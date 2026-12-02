@@ -1,0 +1,440 @@
+import React, { useState } from 'react';
+import { UserPlus, Lock, Plus, Building2 } from 'lucide-react';
+import { updateRemainingLeaves, incrementShortLeave } from '../api';
+
+export default function HRDashboard({ currentUser, employees, onRefresh, onOpenAddModal, onShowDialog }) {
+  const [localRemaining, setLocalRemaining] = useState({});
+  const [selectedDeptFilter, setSelectedDeptFilter] = useState('ALL');
+
+  const isHR = currentUser.role === 'HR';
+  const isAdminOrHR = ['ADMIN', 'HR'].includes(currentUser.role);
+
+  const visibleEmployees = employees.filter((emp) => {
+    if (isAdminOrHR) {
+      if (selectedDeptFilter !== 'ALL' && emp.dept !== selectedDeptFilter) return false;
+      return true;
+    }
+    if (currentUser.role === 'MANAGER') {
+      return emp.dept === currentUser.dept && ['MANAGER', 'SUPERVISOR', 'EMPLOYEE'].includes(emp.role);
+    }
+    if (currentUser.role === 'SUPERVISOR') {
+      return emp.dept === currentUser.dept && ['SUPERVISOR', 'EMPLOYEE'].includes(emp.role);
+    }
+    return emp.id === currentUser.id;
+  });
+
+  const handleInputChange = (empId, field, value) => {
+    setLocalRemaining((prev) => ({ ...prev, [`${empId}_${field}`]: value }));
+  };
+
+  const handleBlur = async (empId, field, value) => {
+    if (!isHR) return;
+    const parsed = parseFloat(value);
+    const safeVal = isNaN(parsed) ? 0 : parsed;
+    const res = await updateRemainingLeaves(empId, { [field]: safeVal, requesterRole: currentUser.role });
+    if (res.error) {
+      onShowDialog({
+        type: 'error',
+        title: 'Update Error',
+        message: res.error
+      });
+    }
+    onRefresh();
+  };
+
+  const handleIncrement = async (empId) => {
+    if (!isHR) return;
+    const res = await incrementShortLeave(empId, currentUser.role);
+    if (res.error) {
+      onShowDialog({
+        type: 'error',
+        title: 'Update Error',
+        message: res.error
+      });
+    }
+    onRefresh();
+  };
+
+  return (
+    <div className="space-y-5 sm:space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
+            {isAdminOrHR ? 'Company-Wide Staff & Leave Records' : `${currentUser.dept} Department Staff Records`}
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-500 mt-1">
+            {isHR
+              ? 'HR Exclusive: You can manually reduce remaining leave counts and increment short leaves.'
+              : 'Read-Only View: Only HR is authorized to reduce remaining leave counts.'}
+          </p>
+        </div>
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 w-full sm:w-auto">
+          {isAdminOrHR && (
+            <select
+              value={selectedDeptFilter}
+              onChange={(e) => setSelectedDeptFilter(e.target.value)}
+              className="bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-medium focus:ring-2 focus:ring-[#1178a4] focus:outline-none w-full sm:w-auto"
+            >
+              <option value="ALL">All Departments</option>
+              <option value="Audit">Audit</option>
+              <option value="Tax">Tax</option>
+              <option value="Secretarial">Secretarial</option>
+              <option value="HR">HR</option>
+              <option value="Accounting">Accounting</option>
+            </select>
+          )}
+
+          {['HR', 'MANAGER', 'SUPERVISOR', 'ADMIN'].includes(currentUser.role) && (
+            <button
+              onClick={onOpenAddModal}
+              className="flex items-center justify-center gap-2 px-4 py-2 bg-[#1178a4] hover:bg-[#0e6388] text-white text-sm font-semibold rounded-lg shadow-sm transition w-full sm:w-auto whitespace-nowrap"
+            >
+              <UserPlus className="w-4 h-4 shrink-0" /> Add Staff Credentials
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Mobile Card List (< md) */}
+      <div className="md:hidden space-y-3">
+        {visibleEmployees.length === 0 ? (
+          <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-8 text-center text-sm text-slate-500">
+            No staff records found for this view.
+          </div>
+        ) : (
+          visibleEmployees.map((emp) => {
+            const annualVal =
+              localRemaining[`${emp.id}_remainingAnnual`] !== undefined
+                ? localRemaining[`${emp.id}_remainingAnnual`]
+                : emp.remainingAnnual;
+
+            const casualVal =
+              localRemaining[`${emp.id}_remainingCasual`] !== undefined
+                ? localRemaining[`${emp.id}_remainingCasual`]
+                : emp.remainingCasual;
+
+            const shortVal =
+              localRemaining[`${emp.id}_shortLeavesTaken`] !== undefined
+                ? localRemaining[`${emp.id}_shortLeavesTaken`]
+                : emp.shortLeavesTaken;
+
+            return (
+              <div
+                key={emp.id}
+                className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-3.5"
+              >
+                {/* Top Header: Name, Email/ID & Attendance */}
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 text-sm truncate">{emp.name}</div>
+                    <div className="text-[11px] text-slate-500 break-all">
+                      {emp.email} &bull; {emp.id}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          emp.role === 'MANAGER'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : emp.role === 'SUPERVISOR'
+                            ? 'bg-amber-100 text-amber-800'
+                            : emp.role === 'HR'
+                            ? 'bg-sky-100 text-[#1178a4]'
+                            : emp.role === 'ADMIN'
+                            ? 'bg-slate-800 text-white'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {emp.role}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                        <Building2 className="w-3 h-3 shrink-0" /> {emp.dept}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="shrink-0">
+                    {emp.presentToday ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 whitespace-nowrap">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                        {emp.presentTime || 'Present'}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 whitespace-nowrap">
+                        <span className="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                        Not Marked
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* 3-Column Leave Quota Grid */}
+                <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100">
+                  {/* Annual */}
+                  <div className="bg-slate-50 rounded-lg p-2.5 border border-slate-200/80 text-center space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Annual</div>
+                    <div className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#1178a4]">
+                      <Lock className="w-2.5 h-2.5" /> Allow: {emp.allowedAnnual}
+                    </div>
+                    {isHR ? (
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={annualVal}
+                        onChange={(e) => handleInputChange(emp.id, 'remainingAnnual', e.target.value)}
+                        onBlur={(e) => handleBlur(emp.id, 'remainingAnnual', e.target.value)}
+                        aria-label={`Remaining annual leaves for ${emp.name}`}
+                        className={`w-full px-1.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none ${
+                          Number(annualVal) <= 0
+                            ? 'bg-red-50 text-red-600 border-red-300'
+                            : 'bg-white border-slate-300'
+                        }`}
+                      />
+                    ) : (
+                      <div
+                        className={`font-bold text-sm py-0.5 rounded ${
+                          Number(emp.remainingAnnual) <= 0 ? 'text-red-600 bg-red-50' : 'text-slate-900'
+                        }`}
+                      >
+                        {emp.remainingAnnual} left
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Casual */}
+                  <div className="bg-slate-50 rounded-lg p-2.5 border border-slate-200/80 text-center space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Casual</div>
+                    <div className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700">
+                      <Lock className="w-2.5 h-2.5" /> Allow: {emp.allowedCasual}
+                    </div>
+                    {isHR ? (
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={casualVal}
+                        onChange={(e) => handleInputChange(emp.id, 'remainingCasual', e.target.value)}
+                        onBlur={(e) => handleBlur(emp.id, 'remainingCasual', e.target.value)}
+                        aria-label={`Remaining casual leaves for ${emp.name}`}
+                        className={`w-full px-1.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-amber-500 focus:outline-none ${
+                          Number(casualVal) <= 0
+                            ? 'bg-red-50 text-red-600 border-red-300'
+                            : 'bg-white border-slate-300'
+                        }`}
+                      />
+                    ) : (
+                      <div
+                        className={`font-bold text-sm py-0.5 rounded ${
+                          Number(emp.remainingCasual) <= 0 ? 'text-red-600 bg-red-50' : 'text-slate-900'
+                        }`}
+                      >
+                        {emp.remainingCasual} left
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Short Leaves */}
+                  <div className="bg-slate-50 rounded-lg p-2.5 border border-slate-200/80 text-center space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Short</div>
+                    <div className="text-[10px] font-semibold text-slate-400">Limit: 2/mo</div>
+                    {isHR ? (
+                      <div className="flex items-center justify-center gap-1">
+                        <input
+                          type="number"
+                          step="1"
+                          min="0"
+                          value={shortVal}
+                          onChange={(e) => handleInputChange(emp.id, 'shortLeavesTaken', e.target.value)}
+                          onBlur={(e) => handleBlur(emp.id, 'shortLeavesTaken', e.target.value)}
+                          aria-label={`Short leaves taken for ${emp.name}`}
+                          className="w-11 px-1 py-1 text-center font-bold text-sm border border-sky-200 bg-sky-50 text-[#1178a4] rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleIncrement(emp.id)}
+                          title="HR Only: Add +1 Short Leave"
+                          className="p-1.5 bg-[#1178a4] hover:bg-[#0e6388] text-white rounded-lg shadow-sm shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="font-bold text-sm text-[#1178a4] py-0.5">
+                        {emp.shortLeavesTaken} / 2
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Desktop & Tablet Table View (md+) */}
+      <div className="hidden md:block bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+        <div className="w-full overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[800px]">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600 uppercase tracking-wider">
+                <th className="px-4 sm:px-5 py-3.5 whitespace-nowrap">Staff Member</th>
+                <th className="px-4 py-3.5 whitespace-nowrap">Role & Dept</th>
+                <th className="px-4 py-3.5 text-center whitespace-nowrap">Allowed Annual</th>
+                <th className="px-4 py-3.5 text-center whitespace-nowrap">Remaining Annual</th>
+                <th className="px-4 py-3.5 text-center whitespace-nowrap">Allowed Casual</th>
+                <th className="px-4 py-3.5 text-center whitespace-nowrap">Remaining Casual</th>
+                <th className="px-4 sm:px-5 py-3.5 text-center whitespace-nowrap">Short Leaves Taken</th>
+                <th className="px-4 sm:px-5 py-3.5 text-center whitespace-nowrap">Today's Attendance</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200">
+              {visibleEmployees.length === 0 ? (
+                <tr>
+                  <td colSpan="8" className="text-center py-8 text-sm text-slate-500">
+                    No staff records found for this view.
+                  </td>
+                </tr>
+              ) : (
+                visibleEmployees.map((emp) => {
+                  const annualVal =
+                    localRemaining[`${emp.id}_remainingAnnual`] !== undefined
+                      ? localRemaining[`${emp.id}_remainingAnnual`]
+                      : emp.remainingAnnual;
+
+                  const casualVal =
+                    localRemaining[`${emp.id}_remainingCasual`] !== undefined
+                      ? localRemaining[`${emp.id}_remainingCasual`]
+                      : emp.remainingCasual;
+
+                  const shortVal =
+                    localRemaining[`${emp.id}_shortLeavesTaken`] !== undefined
+                      ? localRemaining[`${emp.id}_shortLeavesTaken`]
+                      : emp.shortLeavesTaken;
+
+                  return (
+                    <tr key={emp.id} className="hover:bg-slate-50 transition">
+                      <td className="px-4 sm:px-5 py-4 whitespace-nowrap">
+                        <div className="font-semibold text-slate-900">{emp.name}</div>
+                        <div className="text-xs text-slate-500">{emp.email} &bull; {emp.id}</div>
+                      </td>
+
+                      <td className="px-4 py-4 whitespace-nowrap">
+                        <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
+                          emp.role === 'MANAGER' ? 'bg-emerald-100 text-emerald-800' :
+                          emp.role === 'SUPERVISOR' ? 'bg-amber-100 text-amber-800' :
+                          emp.role === 'HR' ? 'bg-sky-100 text-[#1178a4]' :
+                          emp.role === 'ADMIN' ? 'bg-slate-800 text-white' :
+                          'bg-slate-100 text-slate-700'
+                        }`}>
+                          {emp.role}
+                        </span>
+                        <div className="text-xs text-slate-500 mt-1 flex items-center gap-1">
+                          <Building2 className="w-3 h-3 shrink-0" /> {emp.dept}
+                        </div>
+                      </td>
+
+                      {/* Allowed Annual (Locked) */}
+                      <td className="px-4 py-4 text-center whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-50 text-[#1178a4] border border-sky-200">
+                          <Lock className="w-3 h-3 shrink-0" /> {emp.allowedAnnual}
+                        </span>
+                      </td>
+
+                      {/* Remaining Annual (Editable ONLY by HR) */}
+                      <td className="px-4 py-4 text-center whitespace-nowrap">
+                        {isHR ? (
+                          <input
+                            type="number"
+                            step="0.5"
+                            value={annualVal}
+                            onChange={(e) => handleInputChange(emp.id, 'remainingAnnual', e.target.value)}
+                            onBlur={(e) => handleBlur(emp.id, 'remainingAnnual', e.target.value)}
+                            className={`w-20 px-2.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none ${
+                              Number(annualVal) <= 0 ? 'bg-red-50 text-red-600 border-red-300' : 'bg-white border-slate-300'
+                            }`}
+                          />
+                        ) : (
+                          <span className={`font-bold text-sm px-2.5 py-1 rounded-lg ${Number(emp.remainingAnnual) <= 0 ? 'text-red-600 bg-red-50' : 'text-slate-800'}`}>
+                            {emp.remainingAnnual}
+                          </span>
+                        )}
+                      </td>
+
+                      {/* Allowed Casual (Locked) */}
+                      <td className="px-4 py-4 text-center whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                          <Lock className="w-3 h-3 shrink-0" /> {emp.allowedCasual}
+                        </span>
+                      </td>
+
+                      {/* Remaining Casual (Editable ONLY by HR) */}
+                      <td className="px-4 py-4 text-center whitespace-nowrap">
+                        {isHR ? (
+                          <input
+                            type="number"
+                            step="0.5"
+                            value={casualVal}
+                            onChange={(e) => handleInputChange(emp.id, 'remainingCasual', e.target.value)}
+                            onBlur={(e) => handleBlur(emp.id, 'remainingCasual', e.target.value)}
+                            className={`w-20 px-2.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-amber-500 focus:outline-none ${
+                              Number(casualVal) <= 0 ? 'bg-red-50 text-red-600 border-red-300' : 'bg-white border-slate-300'
+                            }`}
+                          />
+                        ) : (
+                          <span className={`font-bold text-sm px-2.5 py-1 rounded-lg ${Number(emp.remainingCasual) <= 0 ? 'text-red-600 bg-red-50' : 'text-slate-800'}`}>
+                            {emp.remainingCasual}
+                          </span>
+                        )}
+                      </td>
+
+                      {/* Short Leaves Taken (Editable ONLY by HR) */}
+                      <td className="px-4 sm:px-5 py-4 text-center whitespace-nowrap">
+                        {isHR ? (
+                          <div className="inline-flex items-center gap-2">
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              value={shortVal}
+                              onChange={(e) => handleInputChange(emp.id, 'shortLeavesTaken', e.target.value)}
+                              onBlur={(e) => handleBlur(emp.id, 'shortLeavesTaken', e.target.value)}
+                              className="w-16 px-2 py-1 text-center font-bold text-sm border border-sky-200 bg-sky-50 text-[#1178a4] rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleIncrement(emp.id)}
+                              title="HR Only: Add +1 Short Leave"
+                              className="p-1.5 bg-[#1178a4] hover:bg-[#0e6388] text-white rounded-lg shadow-sm"
+                            >
+                              <Plus className="w-4 h-4" />
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="font-bold text-sm text-[#1178a4] bg-sky-50 px-3 py-1 rounded-lg border border-sky-200">
+                            {emp.shortLeavesTaken} / 2
+                          </span>
+                        )}
+                      </td>
+
+                      {/* Attendance */}
+                      <td className="px-4 sm:px-5 py-4 text-center whitespace-nowrap">
+                        {emp.presentToday ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">
+                            <span className="w-2 h-2 rounded-full bg-emerald-500"></span> Present ({emp.presentTime})
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600">
+                            <span className="w-2 h-2 rounded-full bg-slate-400"></span> Not Marked
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

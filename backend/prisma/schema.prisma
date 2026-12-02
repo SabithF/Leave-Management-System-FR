@@ -1,0 +1,59 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Employee {
+  id               String         @id
+  name             String
+  email            String         @unique
+  password         String
+  role             String         @default("EMPLOYEE") // "ADMIN" | "HR" | "MANAGER" | "SUPERVISOR" | "EMPLOYEE"
+  dept             String         // "Audit" | "Tax" | "Secretarial" | "HR" | "Accounting"
+  allowedAnnual    Float          @default(14)
+  remainingAnnual  Float          @default(14)
+  allowedCasual    Float          @default(7)
+  remainingCasual  Float          @default(7)
+  shortLeavesTaken Float          @default(0)
+  attendanceDate   String
+  presentToday     Boolean        @default(false)
+  presentTime      String?
+  leaveRequests    LeaveRequest[]
+}
+
+model LeaveRequest {
+  id             Int      @id @default(autoincrement())
+  employeeId     String
+  employee       Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveType      String   // "Annual Leave" | "Casual Leave" | "Short Leave"
+  days           Float
+  startDate      String?  // YYYY-MM-DD
+  endDate        String?  // YYYY-MM-DD (Auto-calculated)
+  reason         String
+  attachmentName String?  // Original file name (e.g., "medical_certificate.pdf")
+  attachmentData String?  // Base64 Data URL of the supporting document
+  status         String   @default("PENDING") // "PENDING" | "APPROVED" | "REJECTED"
+  approvedBy     String?
+  exceedsQuota     Boolean  @default(false)
+  exceededBy       Float    @default(0)
+  proofRequested   Boolean  @default(false)
+  proofStatus      String   @default("NONE") // "NONE" | "REQUESTED" | "SUBMITTED"
+  proofRequestNote String?
+  proofRequestedBy String?
+  createdAt        DateTime @default(now())
+}
+
+model UserSession {
+  id           String   @id
+  employeeId   String
+  lastActiveAt DateTime @default(now())
+  expiresAt    DateTime
+  revoked      Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([employeeId])
+}
