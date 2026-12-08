@@ -19,40 +19,43 @@ const AUTH_COOKIE_NAME = 'leavecore_token';
 // In-memory sliding session cache backed by PostgreSQL (Prisma UserSession)
 const activeSessions = new Map();
 
-// Ensure UserSession table exists in PostgreSQL on startup
-const ensureSessionTable = async () => {
+const runSafeDDL = async (sql) => {
   try {
-    await prisma.$executeRawUnsafe(`
-      CREATE TABLE IF NOT EXISTS "UserSession" (
-        "id" TEXT NOT NULL,
-        "employeeId" TEXT NOT NULL,
-        "lastActiveAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        "expiresAt" TIMESTAMP(3) NOT NULL,
-        "revoked" BOOLEAN NOT NULL DEFAULT false,
-        "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        CONSTRAINT "UserSession_pkey" PRIMARY KEY ("id")
-      );
-    `);
-    await prisma.$executeRawUnsafe(`
-      CREATE INDEX IF NOT EXISTS "UserSession_employeeId_idx" ON "UserSession"("employeeId");
-    `);
-    await prisma.$executeRawUnsafe(`
-      ALTER TABLE "LeaveRequest"
-        ADD COLUMN IF NOT EXISTS "proofRequested" BOOLEAN NOT NULL DEFAULT false,
-        ADD COLUMN IF NOT EXISTS "proofStatus" TEXT NOT NULL DEFAULT 'NONE',
-        ADD COLUMN IF NOT EXISTS "proofRequestNote" TEXT,
-        ADD COLUMN IF NOT EXISTS "proofRequestedBy" TEXT;
-    `);
-    await prisma.$executeRawUnsafe(`
-      ALTER TABLE "Employee"
-        ADD COLUMN IF NOT EXISTS "shortLeaveResetMonth" TEXT;
-    `);
-    await ensureMonthlyShortLeaveResetAll(true);
+    await prisma.$executeRawUnsafe(sql);
   } catch (err) {
-    console.warn('Session table initialization notice:', err.message);
+    console.warn('DB DDL initialization notice:', err.message);
   }
 };
-ensureSessionTable();
+
+// Ensure UserSession table & columns exist in PostgreSQL on startup
+const ensureSessionTable = async () => {
+  await runSafeDDL(`
+    CREATE TABLE IF NOT EXISTS "UserSession" (
+      "id" TEXT NOT NULL,
+      "employeeId" INTEGER NOT NULL,
+      "lastActiveAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "expiresAt" TIMESTAMP(3) NOT NULL,
+      "revoked" BOOLEAN NOT NULL DEFAULT false,
+      "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT "UserSession_pkey" PRIMARY KEY ("id")
+    );
+  `);
+  await runSafeDDL(`
+    CREATE INDEX IF NOT EXISTS "UserSession_employeeId_idx" ON "UserSession"("employeeId");
+  `);
+  await runSafeDDL(`
+    ALTER TABLE "LeaveRequest"
+      ADD COLUMN IF NOT EXISTS "proofRequested" BOOLEAN NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS "proofStatus" TEXT NOT NULL DEFAULT 'NONE',
+      ADD COLUMN IF NOT EXISTS "proofRequestNote" TEXT,
+      ADD COLUMN IF NOT EXISTS "proofRequestedBy" TEXT;
+  `);
+  await runSafeDDL(`
+    ALTER TABLE "Employee"
+      ADD COLUMN IF NOT EXISTS "shortLeaveResetMonth" TEXT;
+  `);
+  await ensureMonthlyShortLeaveResetAll(true);
+};
 
 // CORS configuration (compatible with Express 5)
 app.use(cors({
@@ -129,37 +132,25 @@ const ensureMonthlyShortLeaveResetAll = async (force = false) => {
   if (!force && lastBulkResetMonth === currentMonth) return;
 
   try {
-    await prisma.employee.updateMany({
-      where: {
-        shortLeaveResetMonth: { not: null },
-        NOT: { shortLeaveResetMonth: currentMonth }
-      },
-      data: {
-        shortLeavesTaken: 0,
-        shortLeaveResetMonth: currentMonth
-      }
-    });
+    const monthPrefix = `${currentMonth}%`;
 
-    await prisma.employee.updateMany({
-      where: {
-        shortLeaveResetMonth: null,
-        NOT: { attendanceDate: { startsWith: currentMonth } }
-      },
-      data: {
-        shortLeavesTaken: 0,
-        shortLeaveResetMonth: currentMonth
-      }
-    });
+    await prisma.$executeRaw`
+      UPDATE "Employee"
+      SET "shortLeavesTaken" = 0, "shortLeaveResetMonth" = ${currentMonth}
+      WHERE "shortLeaveResetMonth" IS NOT NULL AND "shortLeaveResetMonth" <> ${currentMonth}
+    `;
 
-    await prisma.employee.updateMany({
-      where: {
-        shortLeaveResetMonth: null,
-        attendanceDate: { startsWith: currentMonth }
-      },
-      data: {
-        shortLeaveResetMonth: currentMonth
-      }
-    });
+    await prisma.$executeRaw`
+      UPDATE "Employee"
+      SET "shortLeavesTaken" = 0, "shortLeaveResetMonth" = ${currentMonth}
+      WHERE "shortLeaveResetMonth" IS NULL AND ("attendanceDate" IS NULL OR "attendanceDate" NOT LIKE ${monthPrefix})
+    `;
+
+    await prisma.$executeRaw`
+      UPDATE "Employee"
+      SET "shortLeaveResetMonth" = ${currentMonth}
+      WHERE "shortLeaveResetMonth" IS NULL AND "attendanceDate" LIKE ${monthPrefix}
+    `;
 
     lastBulkResetMonth = currentMonth;
   } catch (err) {
@@ -167,10 +158,23 @@ const ensureMonthlyShortLeaveResetAll = async (force = false) => {
   }
 };
 
+const dbInitPromise = ensureSessionTable();
+app.use(async (req, res, next) => {
+  await dbInitPromise;
+  next();
+});
+
 const monthlyResetTimer = setInterval(() => {
   ensureMonthlyShortLeaveResetAll();
 }, 60 * 60 * 1000);
 if (monthlyResetTimer.unref) monthlyResetTimer.unref();
+
+const parseEmployeeId = (value) => {
+  const trimmed = String(value ?? '').trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isSafeInteger(num) ? num : null;
+};
 
 // Generate unique Role-based IDs (e.g. EMP001-42, MGR002-19)
 const generateEmployeeId = async (role) => {
@@ -188,8 +192,23 @@ const generateEmployeeId = async (role) => {
 const ensureDailyReset = async (emp) => {
   const today = getTodayString();
   const currentMonth = today.slice(0, 7); // 'YYYY-MM'
-  const lastResetMonth = emp.shortLeaveResetMonth || (emp.attendanceDate ? emp.attendanceDate.slice(0, 7) : null);
+  const hasPrismaResetField = Object.prototype.hasOwnProperty.call(emp, 'shortLeaveResetMonth');
+
+  let empResetMonth = hasPrismaResetField ? emp.shortLeaveResetMonth : null;
+  if (!hasPrismaResetField) {
+    try {
+      const rows = await prisma.$queryRaw`
+        SELECT "shortLeaveResetMonth" FROM "Employee" WHERE "id" = ${emp.id} LIMIT 1
+      `;
+      empResetMonth = rows?.[0]?.shortLeaveResetMonth || null;
+    } catch (err) {
+      empResetMonth = null;
+    }
+  }
+
+  const lastResetMonth = empResetMonth || (emp.attendanceDate ? emp.attendanceDate.slice(0, 7) : null);
   const updateData = {};
+  let needsResetMonthStamp = false;
 
   if (emp.attendanceDate !== today) {
     updateData.attendanceDate = today;
@@ -199,18 +218,61 @@ const ensureDailyReset = async (emp) => {
 
   if (lastResetMonth !== currentMonth) {
     updateData.shortLeavesTaken = 0;
-    updateData.shortLeaveResetMonth = currentMonth;
-  } else if (!emp.shortLeaveResetMonth) {
-    updateData.shortLeaveResetMonth = currentMonth;
+    if (hasPrismaResetField) {
+      updateData.shortLeaveResetMonth = currentMonth;
+    } else {
+      needsResetMonthStamp = true;
+    }
+  } else if (!empResetMonth) {
+    if (hasPrismaResetField) {
+      updateData.shortLeaveResetMonth = currentMonth;
+    } else {
+      needsResetMonthStamp = true;
+    }
   }
 
+  let result = emp;
   if (Object.keys(updateData).length > 0) {
-    return await prisma.employee.update({
+    result = await prisma.employee.update({
       where: { id: emp.id },
       data: updateData
     });
   }
-  return emp;
+
+  if (needsResetMonthStamp) {
+    try {
+      await prisma.$executeRaw`
+        UPDATE "Employee" SET "shortLeaveResetMonth" = ${currentMonth} WHERE "id" = ${emp.id}
+      `;
+    } catch (err) {
+      // Ignore if column unavailable
+    }
+  }
+
+  return result;
+};
+
+// Creates an Employee row safely even if a cached Prisma Client predates shortLeaveResetMonth
+const createEmployeeWithResetMonth = async (data) => {
+  try {
+    return await prisma.employee.create({ data });
+  } catch (err) {
+    if (String(err.message || '').includes('shortLeaveResetMonth')) {
+      const { shortLeaveResetMonth, ...fallbackData } = data;
+      const created = await prisma.employee.create({ data: fallbackData });
+      if (shortLeaveResetMonth) {
+        try {
+          await prisma.$executeRaw`
+            UPDATE "Employee" SET "shortLeaveResetMonth" = ${shortLeaveResetMonth} WHERE "id" = ${created.id}
+          `;
+        } catch (rawErr) {
+          // Ignore if column unavailable
+        }
+      }
+      return created;
+    }
+    throw err;
+  }
 };
 
 // Health Check Endpoint
@@ -347,23 +409,26 @@ const requireActiveSession = async (req, res, next) => {
         activeSessions.set(sessionKey, session);
       } else if (!decoded.sid) {
         // Legacy token without sid: initialize sliding session if still valid
+        const decodedEmpId = parseEmployeeId(decoded.id);
         session = {
           id: sessionKey,
-          employeeId: decoded.id,
+          employeeId: decodedEmpId ?? decoded.id,
           lastActiveAt: now,
           lastDbSyncAt: now,
           revoked: false
         };
         activeSessions.set(sessionKey, session);
-        prisma.userSession.create({
-          data: {
-            id: sessionKey,
-            employeeId: decoded.id,
-            lastActiveAt: new Date(now),
-            expiresAt: new Date(now + IDLE_TIMEOUT_MS),
-            revoked: false
-          }
-        }).catch(() => {});
+        if (decodedEmpId !== null) {
+          prisma.userSession.create({
+            data: {
+              id: sessionKey,
+              employeeId: decodedEmpId,
+              lastActiveAt: new Date(now),
+              expiresAt: new Date(now + IDLE_TIMEOUT_MS),
+              revoked: false
+            }
+          }).catch(() => {});
+        }
       } else {
         clearAuthCookie(res);
         return res.status(401).json({
@@ -471,7 +536,6 @@ app.post('/api/auth/register', async (req, res) => {
       }
     }
 
-    const id = await generateEmployeeId(role);
     const hashedPassword = await bcrypt.hash(password, 10);
     const rawAnnual = parseFloat(allowedAnnual ?? MAX_ANNUAL_LEAVE);
     const rawCasual = parseFloat(allowedCasual ?? MAX_CASUAL_LEAVE);
@@ -486,22 +550,19 @@ app.post('/api/auth/register', async (req, res) => {
     const annual = Math.min(MAX_ANNUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawAnnual) ? MAX_ANNUAL_LEAVE : rawAnnual)));
     const casual = Math.min(MAX_CASUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawCasual) ? MAX_CASUAL_LEAVE : rawCasual)));
 
-    const newUser = await prisma.employee.create({
-      data: {
-        id,
-        name: name.trim(),
-        email: cleanEmail,
-        password: hashedPassword,
-        role,
-        dept,
-        allowedAnnual: annual,
-        remainingAnnual: annual,
-        allowedCasual: casual,
-        remainingCasual: casual,
-        shortLeavesTaken: 0,
-        shortLeaveResetMonth: getCurrentMonthString(),
-        attendanceDate: getTodayString()
-      }
+    const newUser = await createEmployeeWithResetMonth({
+      name: name.trim(),
+      email: cleanEmail,
+      password: hashedPassword,
+      role,
+      dept,
+      allowedAnnual: annual,
+      remainingAnnual: annual,
+      allowedCasual: casual,
+      remainingCasual: casual,
+      shortLeavesTaken: 0,
+      shortLeaveResetMonth: getCurrentMonthString(),
+      attendanceDate: getTodayString()
     });
 
     const { token, lastActiveAt } = await createTrackedSession(newUser, res);
@@ -522,17 +583,25 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   try {
+    const cleanIdentifier = identifier.trim();
+    const numericId = parseEmployeeId(cleanIdentifier);
+    const orFilters = [{ email: cleanIdentifier.toLowerCase() }];
+    if (numericId !== null) {
+      orFilters.push({ id: numericId });
+    }
+
     const user = await prisma.employee.findFirst({
       where: {
-        OR: [
-          { email: identifier.trim().toLowerCase() },
-          { id: identifier.trim().toUpperCase() }
-        ]
+        OR: orFilters
       }
     });
 
     if (!user) {
       return res.status(401).json({ error: 'Account not found. Please check your credentials.' });
+    }
+
+    if (!user.password || typeof user.password !== 'string') {
+      return res.status(401).json({ error: 'Invalid password.' });
     }
 
     const isMatch = await bcrypt.compare(password, user.password);
@@ -605,7 +674,12 @@ app.patch('/api/auth/credentials', requireActiveSession, async (req, res) => {
   }
 
   try {
-    const user = await prisma.employee.findUnique({ where: { id: req.user.id } });
+    const userId = parseEmployeeId(req.user.id);
+    if (userId === null) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
+
+    const user = await prisma.employee.findUnique({ where: { id: userId } });
     if (!user) {
       return res.status(404).json({ error: 'Account not found.' });
     }
@@ -736,7 +810,6 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
       }
     }
 
-    const id = await generateEmployeeId(role);
     const hashedPassword = await bcrypt.hash(password, 10);
     const rawAnnual = parseFloat(allowedAnnual ?? MAX_ANNUAL_LEAVE);
     const rawCasual = parseFloat(allowedCasual ?? MAX_CASUAL_LEAVE);
@@ -751,22 +824,19 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
     const annual = Math.min(MAX_ANNUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawAnnual) ? MAX_ANNUAL_LEAVE : rawAnnual)));
     const casual = Math.min(MAX_CASUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawCasual) ? MAX_CASUAL_LEAVE : rawCasual)));
 
-    const newEmp = await prisma.employee.create({
-      data: {
-        id,
-        name: name.trim(),
-        email: cleanEmail,
-        password: hashedPassword,
-        role,
-        dept,
-        allowedAnnual: annual,
-        remainingAnnual: annual,
-        allowedCasual: casual,
-        remainingCasual: casual,
-        shortLeavesTaken: 0,
-        shortLeaveResetMonth: getCurrentMonthString(),
-        attendanceDate: getTodayString()
-      }
+    const newEmp = await createEmployeeWithResetMonth({
+      name: name.trim(),
+      email: cleanEmail,
+      password: hashedPassword,
+      role,
+      dept,
+      allowedAnnual: annual,
+      remainingAnnual: annual,
+      allowedCasual: casual,
+      remainingCasual: casual,
+      shortLeavesTaken: 0,
+      shortLeaveResetMonth: getCurrentMonthString(),
+      attendanceDate: getTodayString()
     });
 
     const { password: _, ...empSafe } = newEmp;
@@ -778,15 +848,19 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
 
 // 5. HR ONLY: Reduce/Update Remaining Leave Counts (Annual & Casual strictly deduct-only)
 app.patch('/api/employees/:id/remaining', requireActiveSession, async (req, res) => {
-  const { id } = req.params;
+  const empId = parseEmployeeId(req.params.id);
   const { remainingAnnual, remainingCasual, shortLeavesTaken } = req.body;
 
   if (!req.user || req.user.role !== 'HR') {
     return res.status(403).json({ error: 'Only HR is authorized to adjust remaining leave counts.' });
   }
 
+  if (empId === null) {
+    return res.status(400).json({ error: 'Invalid employee ID.' });
+  }
+
   try {
-    let emp = await prisma.employee.findUnique({ where: { id } });
+    let emp = await prisma.employee.findUnique({ where: { id: empId } });
     if (!emp) return res.status(404).json({ error: 'Employee not found' });
 
     emp = await ensureDailyReset(emp);
@@ -839,7 +913,7 @@ app.patch('/api/employees/:id/remaining', requireActiveSession, async (req, res)
       return res.json(empSafe);
     }
 
-    const updated = await prisma.employee.update({ where: { id }, data });
+    const updated = await prisma.employee.update({ where: { id: empId }, data });
     const { password: _, ...empSafe } = updated;
     res.json(empSafe);
   } catch (error) {
@@ -849,14 +923,18 @@ app.patch('/api/employees/:id/remaining', requireActiveSession, async (req, res)
 
 // 6. HR ONLY: Quick Increment Short Leaves (+1, capped at 2/month)
 app.post('/api/employees/:id/increment-short-leave', requireActiveSession, async (req, res) => {
-  const { id } = req.params;
+  const empId = parseEmployeeId(req.params.id);
 
   if (!req.user || req.user.role !== 'HR') {
     return res.status(403).json({ error: 'Only HR is authorized to increment short leaves.' });
   }
 
+  if (empId === null) {
+    return res.status(400).json({ error: 'Invalid employee ID.' });
+  }
+
   try {
-    let emp = await prisma.employee.findUnique({ where: { id } });
+    let emp = await prisma.employee.findUnique({ where: { id: empId } });
     if (!emp) return res.status(404).json({ error: 'Employee not found' });
 
     emp = await ensureDailyReset(emp);
@@ -865,7 +943,7 @@ app.post('/api/employees/:id/increment-short-leave', requireActiveSession, async
     }
 
     const updated = await prisma.employee.update({
-      where: { id },
+      where: { id: empId },
       data: {
         shortLeavesTaken: Math.min(MONTHLY_SHORT_LEAVE_LIMIT, roundToOneDecimal(emp.shortLeavesTaken + 1))
       }
@@ -879,19 +957,23 @@ app.post('/api/employees/:id/increment-short-leave', requireActiveSession, async
 
 // 6b. ADMIN & HR: Manual Reset of Annual (14) and Casual (7) Leave Quotas
 app.post('/api/employees/:id/reset-leaves', requireActiveSession, async (req, res) => {
-  const { id } = req.params;
+  const empId = parseEmployeeId(req.params.id);
 
   if (!req.user || !['ADMIN', 'HR'].includes(req.user.role)) {
     return res.status(403).json({ error: 'Only Admin or HR is authorized to reset leave balances.' });
   }
 
+  if (empId === null) {
+    return res.status(400).json({ error: 'Invalid employee ID.' });
+  }
+
   try {
-    let emp = await prisma.employee.findUnique({ where: { id } });
+    let emp = await prisma.employee.findUnique({ where: { id: empId } });
     if (!emp) return res.status(404).json({ error: 'Employee not found' });
 
     emp = await ensureDailyReset(emp);
     const updated = await prisma.employee.update({
-      where: { id },
+      where: { id: empId },
       data: {
         allowedAnnual: MAX_ANNUAL_LEAVE,
         remainingAnnual: MAX_ANNUAL_LEAVE,
@@ -908,26 +990,31 @@ app.post('/api/employees/:id/reset-leaves', requireActiveSession, async (req, re
 
 // 6c. ADMIN & HR: Delete Employee Record and Dependent Relational Data
 app.delete('/api/employees/:id', requireActiveSession, async (req, res) => {
-  const { id } = req.params;
+  const empId = parseEmployeeId(req.params.id);
 
   if (!req.user || !['ADMIN', 'HR'].includes(req.user.role)) {
     return res.status(403).json({ error: 'Only Admin or HR is authorized to delete employee records.' });
   }
 
+  const actingUserId = parseEmployeeId(req.user.id);
+  if (empId === null || actingUserId === null) {
+    return res.status(400).json({ error: 'Invalid employee ID.' });
+  }
+
   try {
     const actingUser = await prisma.employee.findUnique({
-      where: { id: req.user.id },
+      where: { id: actingUserId },
       select: { id: true, role: true }
     });
     if (!actingUser || !['ADMIN', 'HR'].includes(actingUser.role)) {
       return res.status(403).json({ error: 'Only Admin or HR is authorized to delete employee records.' });
     }
 
-    if (req.user.id === id) {
+    if (actingUserId === empId) {
       return res.status(400).json({ error: 'You cannot delete your own active account.' });
     }
 
-    const existing = await prisma.employee.findUnique({ where: { id } });
+    const existing = await prisma.employee.findUnique({ where: { id: empId } });
     if (!existing) {
       return res.status(404).json({ error: 'Employee not found' });
     }
@@ -937,13 +1024,13 @@ app.delete('/api/employees/:id', requireActiveSession, async (req, res) => {
     }
 
     await prisma.$transaction([
-      prisma.leaveRequest.deleteMany({ where: { employeeId: id } }),
-      prisma.userSession.deleteMany({ where: { employeeId: id } }),
-      prisma.employee.delete({ where: { id } })
+      prisma.leaveRequest.deleteMany({ where: { employeeId: empId } }),
+      prisma.userSession.deleteMany({ where: { employeeId: empId } }),
+      prisma.employee.delete({ where: { id: empId } })
     ]);
 
     for (const [sessionKey, sessionState] of activeSessions.entries()) {
-      if (sessionState.employeeId === id) {
+      if (Number(sessionState.employeeId) === empId) {
         activeSessions.delete(sessionKey);
       }
     }
@@ -951,7 +1038,7 @@ app.delete('/api/employees/:id', requireActiveSession, async (req, res) => {
     res.json({
       status: 'ok',
       message: 'Employee deleted successfully.',
-      deletedEmployeeId: id
+      deletedEmployeeId: empId
     });
   } catch (error) {
     console.error('Delete employee error:', error);
@@ -961,16 +1048,20 @@ app.delete('/api/employees/:id', requireActiveSession, async (req, res) => {
 
 // 7. Mark Daily Attendance (Uses actual Asia/Colombo local time)
 app.post('/api/employees/:id/attendance', requireActiveSession, async (req, res) => {
-  const { id } = req.params;
+  const empId = parseEmployeeId(req.params.id);
+  if (empId === null) {
+    return res.status(400).json({ error: 'Invalid employee ID.' });
+  }
+
   try {
-    let emp = await prisma.employee.findUnique({ where: { id } });
+    let emp = await prisma.employee.findUnique({ where: { id: empId } });
     if (!emp) return res.status(404).json({ error: 'Employee not found' });
 
     emp = await ensureDailyReset(emp);
     if (emp.presentToday) return res.status(400).json({ error: 'Already marked present today' });
 
     const updated = await prisma.employee.update({
-      where: { id },
+      where: { id: empId },
       data: {
         presentToday: true,
         presentTime: getCurrentTimeString()
@@ -987,9 +1078,13 @@ app.post('/api/employees/:id/attendance', requireActiveSession, async (req, res)
 
 // 8. Submit Leave Request (Creates PENDING request with Dates + Supporting Evidence & notifies HR)
 app.post('/api/employees/:id/leave-request', requireActiveSession, async (req, res) => {
-  const { id } = req.params;
+  const empId = parseEmployeeId(req.params.id);
   const { type, days, startDate, endDate, reason, attachmentName, attachmentData } = req.body;
   const requestedAmount = roundToOneDecimal(parseFloat(days));
+
+  if (empId === null) {
+    return res.status(400).json({ error: 'Invalid employee ID.' });
+  }
 
   if (isNaN(requestedAmount) || requestedAmount <= 0) {
     return res.status(400).json({ error: 'Requested amount must be at least 0.5.' });
@@ -1000,7 +1095,7 @@ app.post('/api/employees/:id/leave-request', requireActiveSession, async (req, r
   }
 
   try {
-    let emp = await prisma.employee.findUnique({ where: { id } });
+    let emp = await prisma.employee.findUnique({ where: { id: empId } });
     if (!emp) return res.status(404).json({ error: 'Employee not found' });
 
     // Validate: Staff can only submit a leave request once per day (Asia/Colombo local day)
@@ -1288,7 +1383,7 @@ app.patch('/api/leave-requests/:reqId/upload-proof', requireActiveSession, async
 
     if (!leaveReq) return res.status(404).json({ error: 'Leave request not found' });
 
-    if (leaveReq.employeeId !== employeeId) {
+    if (leaveReq.employeeId !== parseEmployeeId(employeeId)) {
       return res.status(403).json({ error: 'You are only authorized to upload proof for your own leave requests.' });
     }
 
