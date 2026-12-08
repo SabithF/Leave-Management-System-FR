@@ -27,18 +27,33 @@ export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
         { value: 'SUPERVISOR', label: 'Supervisor' }
       ];
     }
-    return [
+    const roles = [
       { value: 'EMPLOYEE', label: 'Employee' },
       { value: 'SUPERVISOR', label: 'Supervisor' },
       { value: 'MANAGER', label: 'Department Manager (Max 1/Dept)' },
-      { value: 'HR', label: 'HR Officer' },
-      { value: 'ADMIN', label: 'Admin' }
+      { value: 'HR', label: 'HR Officer' }
     ];
+    if (currentUser.role === 'ADMIN') {
+      roles.push({ value: 'ADMIN', label: 'Admin' });
+    }
+    return roles;
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+
+    const parsedAnnual = parseFloat(annual);
+    const parsedCasual = parseFloat(casual);
+    if (!isNaN(parsedAnnual) && parsedAnnual > 14) {
+      setError('Allowed Annual Leave cannot exceed 14 days.');
+      return;
+    }
+    if (!isNaN(parsedCasual) && parsedCasual > 7) {
+      setError('Allowed Casual Leave cannot exceed 7 days.');
+      return;
+    }
+
     setLoading(true);
     try {
       const res = await addEmployee({
@@ -179,6 +194,7 @@ export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
               <input
                 type="number"
                 min="0"
+                max="14"
                 step="0.5"
                 required
                 value={annual}
@@ -193,6 +209,7 @@ export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
               <input
                 type="number"
                 min="0"
+                max="7"
                 step="0.5"
                 required
                 value={casual}

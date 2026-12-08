@@ -1,13 +1,20 @@
 import React, { useState } from 'react';
-import { UserPlus, Lock, Plus, Building2 } from 'lucide-react';
-import { updateRemainingLeaves, incrementShortLeave } from '../api';
+import { UserPlus, Lock, Plus, Building2, Trash2, RotateCcw, Check } from 'lucide-react';
+import { updateRemainingLeaves, incrementShortLeave, deleteEmployee, resetEmployeeLeaves } from '../api';
+
+const MAX_ANNUAL_LEAVE = 14;
+const MAX_CASUAL_LEAVE = 7;
+const MONTHLY_SHORT_LEAVE_LIMIT = 2;
 
 export default function HRDashboard({ currentUser, employees, onRefresh, onOpenAddModal, onShowDialog }) {
   const [localRemaining, setLocalRemaining] = useState({});
   const [selectedDeptFilter, setSelectedDeptFilter] = useState('ALL');
+  const [busyEmpId, setBusyEmpId] = useState(null);
+  const [savingField, setSavingField] = useState(null);
 
   const isHR = currentUser.role === 'HR';
   const isAdminOrHR = ['ADMIN', 'HR'].includes(currentUser.role);
+  const canDeleteEmployee = (emp) => currentUser.role === 'ADMIN' || (isHR && emp.role !== 'ADMIN');
 
   const visibleEmployees = employees.filter((emp) => {
     if (isAdminOrHR) {
@@ -23,15 +30,155 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
     return emp.id === currentUser.id;
   });
 
+  const clearLocalField = (empId, field) => {
+    setLocalRemaining((prev) => {
+      const next = { ...prev };
+      delete next[`${empId}_${field}`];
+      return next;
+    });
+  };
+
+  const clearLocalEmployee = (empId) => {
+    setLocalRemaining((prev) => {
+      const next = { ...prev };
+      delete next[`${empId}_remainingAnnual`];
+      delete next[`${empId}_remainingCasual`];
+      delete next[`${empId}_shortLeavesTaken`];
+      return next;
+    });
+  };
+
   const handleInputChange = (empId, field, value) => {
     setLocalRemaining((prev) => ({ ...prev, [`${empId}_${field}`]: value }));
   };
 
-  const handleBlur = async (empId, field, value) => {
+  const isValidReduction = (emp, field) => {
+    const raw = localRemaining[`${emp.id}_${field}`];
+    if (raw === undefined || raw === '') return false;
+    const parsed = parseFloat(raw);
+    if (isNaN(parsed)) return false;
+    const safeVal = Math.round(parsed * 10) / 10;
+    const currentVal = Number(emp[field]);
+    const maxCap = field === 'remainingAnnual' ? MAX_ANNUAL_LEAVE : MAX_CASUAL_LEAVE;
+    return safeVal < currentVal && safeVal <= maxCap;
+  };
+
+  const handleConfirmReduction = async (emp, field) => {
+    if (!isHR) return;
+    const raw = localRemaining[`${emp.id}_${field}`];
+    const parsed = parseFloat(raw);
+    if (isNaN(parsed)) {
+      clearLocalField(emp.id, field);
+      return;
+    }
+
+    const safeVal = Math.round(parsed * 10) / 10;
+    const currentVal = Number(emp[field]);
+    const maxCap = field === 'remainingAnnual' ? MAX_ANNUAL_LEAVE : MAX_CASUAL_LEAVE;
+    const label = field === 'remainingAnnual' ? 'Annual Leave' : 'Casual Leave';
+
+    if (safeVal === currentVal) {
+      clearLocalField(emp.id, field);
+      return;
+    }
+
+    if (safeVal > maxCap || safeVal > currentVal) {
+      clearLocalField(emp.id, field);
+      onShowDialog({
+        type: 'error',
+        title: 'Deduction Only',
+        message:
+          safeVal > maxCap
+            ? `${label} cannot exceed the maximum of ${maxCap} days.`
+            : `${label} is deduct-only and cannot be increased manually. Use Reset to restore balances.`
+      });
+      return;
+    }
+
+    const fieldKey = `${emp.id}_${field}`;
+    setSavingField(fieldKey);
+    try {
+      const res = await updateRemainingLeaves(emp.id, { [field]: safeVal, requesterRole: currentUser.role });
+      clearLocalField(emp.id, field);
+      if (res.error) {
+        onShowDialog({
+          type: 'error',
+          title: 'Update Error',
+          message: res.error
+        });
+      }
+      onRefresh();
+    } finally {
+      setSavingField(null);
+    }
+  };
+
+  const handleDeductOnlyKeyDown = (e, emp, field) => {
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      handleConfirmReduction(emp, field);
+    } else if (e.key === 'Escape') {
+      clearLocalField(emp.id, field);
+      e.target.blur();
+    }
+  };
+
+  const handleBlur = async (emp, field, value) => {
     if (!isHR) return;
     const parsed = parseFloat(value);
-    const safeVal = isNaN(parsed) ? 0 : parsed;
-    const res = await updateRemainingLeaves(empId, { [field]: safeVal, requesterRole: currentUser.role });
+    if (isNaN(parsed)) {
+      clearLocalField(emp.id, field);
+      return;
+    }
+
+    const safeVal = Math.round(parsed * 10) / 10;
+
+    if (field === 'remainingAnnual' || field === 'remainingCasual') {
+      const currentVal = Number(emp[field]);
+      const maxCap = field === 'remainingAnnual' ? MAX_ANNUAL_LEAVE : MAX_CASUAL_LEAVE;
+      const label = field === 'remainingAnnual' ? 'Annual Leave' : 'Casual Leave';
+
+      if (safeVal === currentVal) {
+        clearLocalField(emp.id, field);
+        return;
+      }
+      if (safeVal > maxCap || safeVal > currentVal) {
+        clearLocalField(emp.id, field);
+        onShowDialog({
+          type: 'error',
+          title: 'Deduction Only',
+          message:
+            safeVal > maxCap
+              ? `${label} cannot exceed the maximum of ${maxCap} days.`
+              : `${label} is deduct-only and cannot be increased manually. Use Reset to restore balances.`
+        });
+        return;
+      }
+      // Keep reduced value in localRemaining until HR clicks Confirm (or presses Enter)
+      return;
+    }
+
+    if (field === 'shortLeavesTaken') {
+      const currentVal = Number(emp.shortLeavesTaken);
+      if (safeVal === currentVal) {
+        clearLocalField(emp.id, field);
+        return;
+      }
+      if (safeVal < 0 || safeVal > MONTHLY_SHORT_LEAVE_LIMIT) {
+        clearLocalField(emp.id, field);
+        onShowDialog({
+          type: 'error',
+          title: 'Invalid Short Leave Count',
+          message: `Short leaves taken must be between 0 and ${MONTHLY_SHORT_LEAVE_LIMIT} per month.`
+        });
+        return;
+      }
+    }
+
+    const res = await updateRemainingLeaves(emp.id, { [field]: safeVal, requesterRole: currentUser.role });
+    clearLocalField(emp.id, field);
     if (res.error) {
       onShowDialog({
         type: 'error',
@@ -45,6 +192,7 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
   const handleIncrement = async (empId) => {
     if (!isHR) return;
     const res = await incrementShortLeave(empId, currentUser.role);
+    clearLocalField(empId, 'shortLeavesTaken');
     if (res.error) {
       onShowDialog({
         type: 'error',
@@ -53,6 +201,77 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
       });
     }
     onRefresh();
+  };
+
+  const handleResetLeaves = async (emp) => {
+    if (!isAdminOrHR) return;
+    const confirmed = window.confirm(
+      `Reset leave balances for ${emp.name} (${emp.id}) back to Annual: ${MAX_ANNUAL_LEAVE} and Casual: ${MAX_CASUAL_LEAVE}?`
+    );
+    if (!confirmed) return;
+
+    setBusyEmpId(emp.id);
+    try {
+      const res = await resetEmployeeLeaves(emp.id);
+      clearLocalEmployee(emp.id);
+      if (res.error) {
+        onShowDialog({
+          type: 'error',
+          title: 'Reset Failed',
+          message: res.error
+        });
+      } else {
+        onShowDialog({
+          type: 'success',
+          title: 'Leave Balances Reset',
+          message: `${emp.name}'s Annual Leave (${MAX_ANNUAL_LEAVE}) and Casual Leave (${MAX_CASUAL_LEAVE}) have been reset.`
+        });
+      }
+      onRefresh();
+    } catch (err) {
+      onShowDialog({
+        type: 'error',
+        title: 'Reset Error',
+        message: 'Failed to reset leave balances.'
+      });
+    } finally {
+      setBusyEmpId(null);
+    }
+  };
+
+  const handleDeleteEmployee = async (emp) => {
+    if (!canDeleteEmployee(emp)) return;
+    const confirmed = window.confirm(
+      `Are you sure you want to permanently delete ${emp.name} (${emp.id})? This will also remove their leave requests and cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setBusyEmpId(emp.id);
+    try {
+      const res = await deleteEmployee(emp.id);
+      if (res.error) {
+        onShowDialog({
+          type: 'error',
+          title: 'Delete Failed',
+          message: res.error
+        });
+      } else {
+        onShowDialog({
+          type: 'success',
+          title: 'Employee Deleted',
+          message: `${emp.name} (${emp.id}) has been removed.`
+        });
+      }
+      onRefresh();
+    } catch (err) {
+      onShowDialog({
+        type: 'error',
+        title: 'Delete Error',
+        message: 'Failed to delete employee record.'
+      });
+    } finally {
+      setBusyEmpId(null);
+    }
   };
 
   return (
@@ -177,19 +396,36 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                       <Lock className="w-2.5 h-2.5" /> Allow: {emp.allowedAnnual}
                     </div>
                     {isHR ? (
-                      <input
-                        type="number"
-                        step="0.5"
-                        value={annualVal}
-                        onChange={(e) => handleInputChange(emp.id, 'remainingAnnual', e.target.value)}
-                        onBlur={(e) => handleBlur(emp.id, 'remainingAnnual', e.target.value)}
-                        aria-label={`Remaining annual leaves for ${emp.name}`}
-                        className={`w-full px-1.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none ${
-                          Number(annualVal) <= 0
-                            ? 'bg-red-50 text-red-600 border-red-300'
-                            : 'bg-white border-slate-300'
-                        }`}
-                      />
+                      <div className="flex items-center justify-center gap-1">
+                        <input
+                          type="number"
+                          step="0.5"
+                          max={Math.min(MAX_ANNUAL_LEAVE, Number(emp.remainingAnnual))}
+                          value={annualVal}
+                          onChange={(e) => handleInputChange(emp.id, 'remainingAnnual', e.target.value)}
+                          onKeyDown={(e) => handleDeductOnlyKeyDown(e, emp, 'remainingAnnual')}
+                          onWheel={(e) => e.target.blur()}
+                          onBlur={(e) => handleBlur(emp, 'remainingAnnual', e.target.value)}
+                          aria-label={`Remaining annual leaves for ${emp.name}`}
+                          className={`w-full px-1.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none ${
+                            Number(annualVal) <= 0
+                              ? 'bg-red-50 text-red-600 border-red-300'
+                              : 'bg-white border-slate-300'
+                          }`}
+                        />
+                        {isValidReduction(emp, 'remainingAnnual') && (
+                          <button
+                            type="button"
+                            disabled={savingField === `${emp.id}_remainingAnnual`}
+                            onClick={() => handleConfirmReduction(emp, 'remainingAnnual')}
+                            title="Confirm leave deduction"
+                            aria-label={`Confirm annual leave deduction for ${emp.name}`}
+                            className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-sm shrink-0 transition disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     ) : (
                       <div
                         className={`font-bold text-sm py-0.5 rounded ${
@@ -208,19 +444,36 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                       <Lock className="w-2.5 h-2.5" /> Allow: {emp.allowedCasual}
                     </div>
                     {isHR ? (
-                      <input
-                        type="number"
-                        step="0.5"
-                        value={casualVal}
-                        onChange={(e) => handleInputChange(emp.id, 'remainingCasual', e.target.value)}
-                        onBlur={(e) => handleBlur(emp.id, 'remainingCasual', e.target.value)}
-                        aria-label={`Remaining casual leaves for ${emp.name}`}
-                        className={`w-full px-1.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-amber-500 focus:outline-none ${
-                          Number(casualVal) <= 0
-                            ? 'bg-red-50 text-red-600 border-red-300'
-                            : 'bg-white border-slate-300'
-                        }`}
-                      />
+                      <div className="flex items-center justify-center gap-1">
+                        <input
+                          type="number"
+                          step="0.5"
+                          max={Math.min(MAX_CASUAL_LEAVE, Number(emp.remainingCasual))}
+                          value={casualVal}
+                          onChange={(e) => handleInputChange(emp.id, 'remainingCasual', e.target.value)}
+                          onKeyDown={(e) => handleDeductOnlyKeyDown(e, emp, 'remainingCasual')}
+                          onWheel={(e) => e.target.blur()}
+                          onBlur={(e) => handleBlur(emp, 'remainingCasual', e.target.value)}
+                          aria-label={`Remaining casual leaves for ${emp.name}`}
+                          className={`w-full px-1.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-amber-500 focus:outline-none ${
+                            Number(casualVal) <= 0
+                              ? 'bg-red-50 text-red-600 border-red-300'
+                              : 'bg-white border-slate-300'
+                          }`}
+                        />
+                        {isValidReduction(emp, 'remainingCasual') && (
+                          <button
+                            type="button"
+                            disabled={savingField === `${emp.id}_remainingCasual`}
+                            onClick={() => handleConfirmReduction(emp, 'remainingCasual')}
+                            title="Confirm leave deduction"
+                            aria-label={`Confirm casual leave deduction for ${emp.name}`}
+                            className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-sm shrink-0 transition disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     ) : (
                       <div
                         className={`font-bold text-sm py-0.5 rounded ${
@@ -242,17 +495,19 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                           type="number"
                           step="1"
                           min="0"
+                          max={MONTHLY_SHORT_LEAVE_LIMIT}
                           value={shortVal}
                           onChange={(e) => handleInputChange(emp.id, 'shortLeavesTaken', e.target.value)}
-                          onBlur={(e) => handleBlur(emp.id, 'shortLeavesTaken', e.target.value)}
+                          onBlur={(e) => handleBlur(emp, 'shortLeavesTaken', e.target.value)}
                           aria-label={`Short leaves taken for ${emp.name}`}
                           className="w-11 px-1 py-1 text-center font-bold text-sm border border-sky-200 bg-sky-50 text-[#1178a4] rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
                         />
                         <button
                           type="button"
+                          disabled={Number(emp.shortLeavesTaken) >= MONTHLY_SHORT_LEAVE_LIMIT}
                           onClick={() => handleIncrement(emp.id)}
                           title="HR Only: Add +1 Short Leave"
-                          className="p-1.5 bg-[#1178a4] hover:bg-[#0e6388] text-white rounded-lg shadow-sm shrink-0"
+                          className="p-1.5 bg-[#1178a4] hover:bg-[#0e6388] text-white rounded-lg shadow-sm shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
@@ -264,6 +519,32 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                     )}
                   </div>
                 </div>
+
+                {isAdminOrHR && (
+                  <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                    <button
+                      type="button"
+                      disabled={busyEmpId === emp.id}
+                      onClick={() => handleResetLeaves(emp)}
+                      className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-white hover:bg-slate-50 text-[#1178a4] border border-sky-200 rounded-lg text-xs font-semibold shadow-sm transition disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                      <span>Reset</span>
+                    </button>
+                    {canDeleteEmployee(emp) && (
+                      <button
+                        type="button"
+                        disabled={busyEmpId === emp.id}
+                        onClick={() => handleDeleteEmployee(emp)}
+                        title="Delete Employee"
+                        className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold shadow-sm transition disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Delete</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })
@@ -284,12 +565,15 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                 <th className="px-4 py-3.5 text-center whitespace-nowrap">Remaining Casual</th>
                 <th className="px-4 sm:px-5 py-3.5 text-center whitespace-nowrap">Short Leaves Taken</th>
                 <th className="px-4 sm:px-5 py-3.5 text-center whitespace-nowrap">Today's Attendance</th>
+                {isAdminOrHR && (
+                  <th className="px-4 sm:px-5 py-3.5 text-center whitespace-nowrap">Actions</th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
               {visibleEmployees.length === 0 ? (
                 <tr>
-                  <td colSpan="8" className="text-center py-8 text-sm text-slate-500">
+                  <td colSpan={isAdminOrHR ? 9 : 8} className="text-center py-8 text-sm text-slate-500">
                     No staff records found for this view.
                   </td>
                 </tr>
@@ -342,16 +626,33 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                       {/* Remaining Annual (Editable ONLY by HR) */}
                       <td className="px-4 py-4 text-center whitespace-nowrap">
                         {isHR ? (
-                          <input
-                            type="number"
-                            step="0.5"
-                            value={annualVal}
-                            onChange={(e) => handleInputChange(emp.id, 'remainingAnnual', e.target.value)}
-                            onBlur={(e) => handleBlur(emp.id, 'remainingAnnual', e.target.value)}
-                            className={`w-20 px-2.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none ${
-                              Number(annualVal) <= 0 ? 'bg-red-50 text-red-600 border-red-300' : 'bg-white border-slate-300'
-                            }`}
-                          />
+                          <div className="inline-flex items-center justify-center gap-1.5">
+                            <input
+                              type="number"
+                              step="0.5"
+                              max={Math.min(MAX_ANNUAL_LEAVE, Number(emp.remainingAnnual))}
+                              value={annualVal}
+                              onChange={(e) => handleInputChange(emp.id, 'remainingAnnual', e.target.value)}
+                              onKeyDown={(e) => handleDeductOnlyKeyDown(e, emp, 'remainingAnnual')}
+                              onWheel={(e) => e.target.blur()}
+                              onBlur={(e) => handleBlur(emp, 'remainingAnnual', e.target.value)}
+                              className={`w-20 px-2.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none ${
+                                Number(annualVal) <= 0 ? 'bg-red-50 text-red-600 border-red-300' : 'bg-white border-slate-300'
+                              }`}
+                            />
+                            {isValidReduction(emp, 'remainingAnnual') && (
+                              <button
+                                type="button"
+                                disabled={savingField === `${emp.id}_remainingAnnual`}
+                                onClick={() => handleConfirmReduction(emp, 'remainingAnnual')}
+                                title="Confirm leave deduction"
+                                aria-label={`Confirm annual leave deduction for ${emp.name}`}
+                                className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-sm shrink-0 transition disabled:opacity-50"
+                              >
+                                <Check className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
                         ) : (
                           <span className={`font-bold text-sm px-2.5 py-1 rounded-lg ${Number(emp.remainingAnnual) <= 0 ? 'text-red-600 bg-red-50' : 'text-slate-800'}`}>
                             {emp.remainingAnnual}
@@ -369,16 +670,33 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                       {/* Remaining Casual (Editable ONLY by HR) */}
                       <td className="px-4 py-4 text-center whitespace-nowrap">
                         {isHR ? (
-                          <input
-                            type="number"
-                            step="0.5"
-                            value={casualVal}
-                            onChange={(e) => handleInputChange(emp.id, 'remainingCasual', e.target.value)}
-                            onBlur={(e) => handleBlur(emp.id, 'remainingCasual', e.target.value)}
-                            className={`w-20 px-2.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-amber-500 focus:outline-none ${
-                              Number(casualVal) <= 0 ? 'bg-red-50 text-red-600 border-red-300' : 'bg-white border-slate-300'
-                            }`}
-                          />
+                          <div className="inline-flex items-center justify-center gap-1.5">
+                            <input
+                              type="number"
+                              step="0.5"
+                              max={Math.min(MAX_CASUAL_LEAVE, Number(emp.remainingCasual))}
+                              value={casualVal}
+                              onChange={(e) => handleInputChange(emp.id, 'remainingCasual', e.target.value)}
+                              onKeyDown={(e) => handleDeductOnlyKeyDown(e, emp, 'remainingCasual')}
+                              onWheel={(e) => e.target.blur()}
+                              onBlur={(e) => handleBlur(emp, 'remainingCasual', e.target.value)}
+                              className={`w-20 px-2.5 py-1 text-center font-bold text-sm border rounded-lg focus:ring-2 focus:ring-amber-500 focus:outline-none ${
+                                Number(casualVal) <= 0 ? 'bg-red-50 text-red-600 border-red-300' : 'bg-white border-slate-300'
+                              }`}
+                            />
+                            {isValidReduction(emp, 'remainingCasual') && (
+                              <button
+                                type="button"
+                                disabled={savingField === `${emp.id}_remainingCasual`}
+                                onClick={() => handleConfirmReduction(emp, 'remainingCasual')}
+                                title="Confirm leave deduction"
+                                aria-label={`Confirm casual leave deduction for ${emp.name}`}
+                                className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-sm shrink-0 transition disabled:opacity-50"
+                              >
+                                <Check className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
                         ) : (
                           <span className={`font-bold text-sm px-2.5 py-1 rounded-lg ${Number(emp.remainingCasual) <= 0 ? 'text-red-600 bg-red-50' : 'text-slate-800'}`}>
                             {emp.remainingCasual}
@@ -394,16 +712,18 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                               type="number"
                               step="1"
                               min="0"
+                              max={MONTHLY_SHORT_LEAVE_LIMIT}
                               value={shortVal}
                               onChange={(e) => handleInputChange(emp.id, 'shortLeavesTaken', e.target.value)}
-                              onBlur={(e) => handleBlur(emp.id, 'shortLeavesTaken', e.target.value)}
+                              onBlur={(e) => handleBlur(emp, 'shortLeavesTaken', e.target.value)}
                               className="w-16 px-2 py-1 text-center font-bold text-sm border border-sky-200 bg-sky-50 text-[#1178a4] rounded-lg focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
                             />
                             <button
                               type="button"
+                              disabled={Number(emp.shortLeavesTaken) >= MONTHLY_SHORT_LEAVE_LIMIT}
                               onClick={() => handleIncrement(emp.id)}
                               title="HR Only: Add +1 Short Leave"
-                              className="p-1.5 bg-[#1178a4] hover:bg-[#0e6388] text-white rounded-lg shadow-sm"
+                              className="p-1.5 bg-[#1178a4] hover:bg-[#0e6388] text-white rounded-lg shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <Plus className="w-4 h-4" />
                             </button>
@@ -427,6 +747,36 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                           </span>
                         )}
                       </td>
+
+                      {/* Actions (Reset & Delete for Admin/HR) */}
+                      {isAdminOrHR && (
+                        <td className="px-4 sm:px-5 py-4 text-center whitespace-nowrap">
+                          <div className="inline-flex items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busyEmpId === emp.id}
+                              onClick={() => handleResetLeaves(emp)}
+                              title="Reset Annual (14) & Casual (7) Leaves"
+                              className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-white hover:bg-slate-50 text-[#1178a4] border border-sky-200 rounded-lg text-xs font-semibold shadow-sm transition disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                              <span>Reset</span>
+                            </button>
+                            {canDeleteEmployee(emp) && (
+                              <button
+                                type="button"
+                                disabled={busyEmpId === emp.id}
+                                onClick={() => handleDeleteEmployee(emp)}
+                                title="Delete Employee"
+                                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold shadow-sm transition disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })

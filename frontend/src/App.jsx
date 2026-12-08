@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Users, UserCheck, ClipboardCheck, LogOut, LayoutDashboard } from 'lucide-react';
+import { Users, UserCheck, ClipboardCheck, LogOut, LayoutDashboard, Settings } from 'lucide-react';
 import {
   fetchEmployees,
   fetchLeaveRequests,
@@ -17,6 +17,7 @@ import AddEmployeeModal from './components/AddEmployeeModal';
 import BreachModal from './components/BreachModal';
 import DialogModal from './components/DialogModal';
 import IdleWarningModal from './components/IdleWarningModal';
+import SettingsPage from './components/SettingsPage';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState(() => {
@@ -81,16 +82,28 @@ export default function App() {
     }
   };
 
+  const currentUserId = currentUser?.id;
+  const currentUserRole = currentUser?.role;
+
   useEffect(() => {
-    if (currentUser) {
+    if (currentUserId) {
       loadData();
-      if (['ADMIN', 'HR', 'MANAGER', 'SUPERVISOR'].includes(currentUser.role)) {
+      if (['ADMIN', 'HR', 'MANAGER', 'SUPERVISOR'].includes(currentUserRole)) {
         setView('dashboard');
       } else {
         setView('portal');
       }
     }
-  }, [currentUser]);
+  }, [currentUserId, currentUserRole]);
+
+  const handleUserUpdated = (updatedUser, newToken) => {
+    localStorage.setItem('leavecore_user', JSON.stringify(updatedUser));
+    if (newToken) {
+      localStorage.setItem('leavecore_token', newToken);
+    }
+    setCurrentUser(updatedUser);
+    loadData();
+  };
 
   const handleLogout = async () => {
     await logoutUserSession();
@@ -221,6 +234,22 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={() =>
+                    setView(view === 'settings' ? (isManagement ? 'dashboard' : 'portal') : 'settings')
+                  }
+                  title="Account Settings"
+                  aria-label="Account Settings"
+                  className={`p-2 rounded-lg transition shrink-0 ${
+                    view === 'settings'
+                      ? 'bg-sky-50 text-[#1178a4]'
+                      : 'text-slate-400 hover:text-[#1178a4] hover:bg-sky-50'
+                  }`}
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleLogout}
                   title="Log out"
                   aria-label="Log out"
@@ -294,7 +323,14 @@ export default function App() {
       </header>
 
       <main className="max-w-6xl mx-auto px-3 sm:px-4 mt-5 sm:mt-8">
-        {view === 'dashboard' && isManagement ? (
+        {view === 'settings' ? (
+          <SettingsPage
+            currentUser={currentUser}
+            onUserUpdated={handleUserUpdated}
+            onBack={() => setView(isManagement ? 'dashboard' : 'portal')}
+            onShowDialog={setDialogData}
+          />
+        ) : view === 'dashboard' && isManagement ? (
           <OverviewDashboard
             currentUser={currentUser}
             employees={employees}

@@ -115,6 +115,14 @@ export const logoutUserSession = async () => {
   }
 };
 
+export const updateUserCredentials = async (payload) => {
+  return authFetch(`${API_BASE}/auth/credentials`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+};
+
 export const fetchEmployees = async (options = {}) => {
   return authFetch(`${API_BASE}/employees`, options);
 };
@@ -140,6 +148,19 @@ export const incrementShortLeave = async (id, requesterRole) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ requesterRole })
+  });
+};
+
+export const resetEmployeeLeaves = async (id) => {
+  return authFetch(`${API_BASE}/employees/${id}/reset-leaves`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' }
+  });
+};
+
+export const deleteEmployee = async (id) => {
+  return authFetch(`${API_BASE}/employees/${id}`, {
+    method: 'DELETE'
   });
 };
 

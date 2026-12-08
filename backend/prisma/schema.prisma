@@ -18,8 +18,9 @@ model Employee {
   remainingAnnual  Float          @default(14)
   allowedCasual    Float          @default(7)
   remainingCasual  Float          @default(7)
-  shortLeavesTaken Float          @default(0)
-  attendanceDate   String
+  shortLeavesTaken     Float          @default(0)
+  shortLeaveResetMonth String?
+  attendanceDate       String
   presentToday     Boolean        @default(false)
   presentTime      String?
   leaveRequests    LeaveRequest[]

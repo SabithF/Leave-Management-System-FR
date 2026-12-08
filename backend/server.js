@@ -43,6 +43,11 @@ const ensureSessionTable = async () => {
         ADD COLUMN IF NOT EXISTS "proofRequestNote" TEXT,
         ADD COLUMN IF NOT EXISTS "proofRequestedBy" TEXT;
     `);
+    await prisma.$executeRawUnsafe(`
+      ALTER TABLE "Employee"
+        ADD COLUMN IF NOT EXISTS "shortLeaveResetMonth" TEXT;
+    `);
+    await ensureMonthlyShortLeaveResetAll(true);
   } catch (err) {
     console.warn('Session table initialization notice:', err.message);
   }
@@ -67,6 +72,8 @@ const getTodayString = () => {
   // Returns YYYY-MM-DD in Asia/Colombo local time
   return new Date().toLocaleDateString('en-CA', { timeZone: TIMEZONE });
 };
+
+const getCurrentMonthString = () => getTodayString().slice(0, 7);
 
 const getCurrentTimeString = () => {
   // Returns actual Asia/Colombo local time (e.g., "03:39 PM")
@@ -110,7 +117,60 @@ const calculateEndDate = (startDateStr, days, isShortLeave) => {
 };
 
 const roundToOneDecimal = (num) => Math.round(num * 10) / 10;
+const MAX_ANNUAL_LEAVE = 14;
+const MAX_CASUAL_LEAVE = 7;
 const MONTHLY_SHORT_LEAVE_LIMIT = 2;
+
+let lastBulkResetMonth = null;
+
+// Automatically resets Short Leaves once at the start of every new calendar month
+const ensureMonthlyShortLeaveResetAll = async (force = false) => {
+  const currentMonth = getCurrentMonthString();
+  if (!force && lastBulkResetMonth === currentMonth) return;
+
+  try {
+    await prisma.employee.updateMany({
+      where: {
+        shortLeaveResetMonth: { not: null },
+        NOT: { shortLeaveResetMonth: currentMonth }
+      },
+      data: {
+        shortLeavesTaken: 0,
+        shortLeaveResetMonth: currentMonth
+      }
+    });
+
+    await prisma.employee.updateMany({
+      where: {
+        shortLeaveResetMonth: null,
+        NOT: { attendanceDate: { startsWith: currentMonth } }
+      },
+      data: {
+        shortLeavesTaken: 0,
+        shortLeaveResetMonth: currentMonth
+      }
+    });
+
+    await prisma.employee.updateMany({
+      where: {
+        shortLeaveResetMonth: null,
+        attendanceDate: { startsWith: currentMonth }
+      },
+      data: {
+        shortLeaveResetMonth: currentMonth
+      }
+    });
+
+    lastBulkResetMonth = currentMonth;
+  } catch (err) {
+    console.warn('Monthly short leave reset notice:', err.message);
+  }
+};
+
+const monthlyResetTimer = setInterval(() => {
+  ensureMonthlyShortLeaveResetAll();
+}, 60 * 60 * 1000);
+if (monthlyResetTimer.unref) monthlyResetTimer.unref();
 
 // Generate unique Role-based IDs (e.g. EMP001-42, MGR002-19)
 const generateEmployeeId = async (role) => {
@@ -128,7 +188,7 @@ const generateEmployeeId = async (role) => {
 const ensureDailyReset = async (emp) => {
   const today = getTodayString();
   const currentMonth = today.slice(0, 7); // 'YYYY-MM'
-  const empMonth = emp.attendanceDate ? emp.attendanceDate.slice(0, 7) : currentMonth;
+  const lastResetMonth = emp.shortLeaveResetMonth || (emp.attendanceDate ? emp.attendanceDate.slice(0, 7) : null);
   const updateData = {};
 
   if (emp.attendanceDate !== today) {
@@ -137,8 +197,11 @@ const ensureDailyReset = async (emp) => {
     updateData.presentTime = null;
   }
 
-  if (empMonth !== currentMonth) {
+  if (lastResetMonth !== currentMonth) {
     updateData.shortLeavesTaken = 0;
+    updateData.shortLeaveResetMonth = currentMonth;
+  } else if (!emp.shortLeaveResetMonth) {
+    updateData.shortLeaveResetMonth = currentMonth;
   }
 
   if (Object.keys(updateData).length > 0) {
@@ -410,8 +473,18 @@ app.post('/api/auth/register', async (req, res) => {
 
     const id = await generateEmployeeId(role);
     const hashedPassword = await bcrypt.hash(password, 10);
-    const annual = Math.max(0, roundToOneDecimal(parseFloat(allowedAnnual ?? 14)));
-    const casual = Math.max(0, roundToOneDecimal(parseFloat(allowedCasual ?? 7)));
+    const rawAnnual = parseFloat(allowedAnnual ?? MAX_ANNUAL_LEAVE);
+    const rawCasual = parseFloat(allowedCasual ?? MAX_CASUAL_LEAVE);
+
+    if (!isNaN(rawAnnual) && rawAnnual > MAX_ANNUAL_LEAVE) {
+      return res.status(400).json({ error: `Allowed Annual Leave cannot exceed ${MAX_ANNUAL_LEAVE} days.` });
+    }
+    if (!isNaN(rawCasual) && rawCasual > MAX_CASUAL_LEAVE) {
+      return res.status(400).json({ error: `Allowed Casual Leave cannot exceed ${MAX_CASUAL_LEAVE} days.` });
+    }
+
+    const annual = Math.min(MAX_ANNUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawAnnual) ? MAX_ANNUAL_LEAVE : rawAnnual)));
+    const casual = Math.min(MAX_CASUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawCasual) ? MAX_CASUAL_LEAVE : rawCasual)));
 
     const newUser = await prisma.employee.create({
       data: {
@@ -426,6 +499,7 @@ app.post('/api/auth/register', async (req, res) => {
         allowedCasual: casual,
         remainingCasual: casual,
         shortLeavesTaken: 0,
+        shortLeaveResetMonth: getCurrentMonthString(),
         attendanceDate: getTodayString()
       }
     });
@@ -466,9 +540,10 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid password.' });
     }
 
-    const { token, lastActiveAt } = await createTrackedSession(user, res);
+    const syncedUser = await ensureDailyReset(user);
+    const { token, lastActiveAt } = await createTrackedSession(syncedUser, res);
 
-    const { password: _, ...userSafe } = user;
+    const { password: _, ...userSafe } = syncedUser;
     res.json({ token, user: userSafe, lastActiveAt, idleTimeoutMs: IDLE_TIMEOUT_MS });
   } catch (error) {
     console.error('Login error:', error);
@@ -521,6 +596,94 @@ app.post('/api/auth/logout', async (req, res) => {
   res.json({ status: 'ok', message: 'Logged out successfully' });
 });
 
+// 2d. Update Logged-in User's Own Credentials (Name, Email, Password)
+app.patch('/api/auth/credentials', requireActiveSession, async (req, res) => {
+  const { currentPassword, name, email, newPassword } = req.body;
+
+  if (!currentPassword) {
+    return res.status(400).json({ error: 'Current password is required to update your credentials.' });
+  }
+
+  try {
+    const user = await prisma.employee.findUnique({ where: { id: req.user.id } });
+    if (!user) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+
+    const isMatch = await bcrypt.compare(currentPassword, user.password);
+    if (!isMatch) {
+      return res.status(400).json({ error: 'Current password is incorrect.' });
+    }
+
+    const updateData = {};
+
+    if (name !== undefined) {
+      const trimmedName = String(name).trim();
+      if (!trimmedName) {
+        return res.status(400).json({ error: 'Full name cannot be empty.' });
+      }
+      if (trimmedName !== user.name) {
+        updateData.name = trimmedName;
+      }
+    }
+
+    if (email !== undefined) {
+      const cleanEmail = String(email).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      if (cleanEmail !== user.email) {
+        const existingEmail = await prisma.employee.findUnique({ where: { email: cleanEmail } });
+        if (existingEmail && existingEmail.id !== user.id) {
+          return res.status(400).json({ error: 'An account with this email already exists.' });
+        }
+        updateData.email = cleanEmail;
+      }
+    }
+
+    if (newPassword !== undefined && String(newPassword).length > 0) {
+      if (String(newPassword).length < 4) {
+        return res.status(400).json({ error: 'New password must be at least 4 characters long.' });
+      }
+      updateData.password = await bcrypt.hash(String(newPassword), 10);
+    }
+
+    if (Object.keys(updateData).length === 0) {
+      return res.status(400).json({ error: 'No changes detected. Update your name, email, or password to save.' });
+    }
+
+    const updatedUser = await prisma.employee.update({
+      where: { id: user.id },
+      data: updateData
+    });
+
+    const sid = req.session?.id || req.user?.sid || crypto.randomUUID();
+    const refreshedToken = jwt.sign(
+      {
+        id: updatedUser.id,
+        email: updatedUser.email,
+        role: updatedUser.role,
+        dept: updatedUser.dept,
+        name: updatedUser.name,
+        sid
+      },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+    setAuthCookie(res, refreshedToken);
+
+    const { password: _, ...userSafe } = updatedUser;
+    res.json({
+      token: refreshedToken,
+      user: userSafe,
+      message: 'Account credentials updated successfully.'
+    });
+  } catch (error) {
+    console.error('Update credentials error:', error);
+    res.status(500).json({ error: 'Failed to update credentials: ' + error.message });
+  }
+});
+
 // ================= EMPLOYEE & HIERARCHY ROUTES =================
 
 // 3. Get All Employees
@@ -544,6 +707,9 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
   }
 
   // Enforce hierarchy permissions when adding staff
+  if (role === 'ADMIN' && (!req.user || req.user.role !== 'ADMIN')) {
+    return res.status(403).json({ error: 'Only Admin is authorized to create Admin accounts.' });
+  }
   if (creatorRole === 'SUPERVISOR' && (dept !== creatorDept || role !== 'EMPLOYEE')) {
     return res.status(403).json({ error: 'Supervisors can only add Employees to their own department.' });
   }
@@ -572,8 +738,18 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
 
     const id = await generateEmployeeId(role);
     const hashedPassword = await bcrypt.hash(password, 10);
-    const annual = Math.max(0, roundToOneDecimal(parseFloat(allowedAnnual ?? 14)));
-    const casual = Math.max(0, roundToOneDecimal(parseFloat(allowedCasual ?? 7)));
+    const rawAnnual = parseFloat(allowedAnnual ?? MAX_ANNUAL_LEAVE);
+    const rawCasual = parseFloat(allowedCasual ?? MAX_CASUAL_LEAVE);
+
+    if (!isNaN(rawAnnual) && rawAnnual > MAX_ANNUAL_LEAVE) {
+      return res.status(400).json({ error: `Allowed Annual Leave cannot exceed ${MAX_ANNUAL_LEAVE} days.` });
+    }
+    if (!isNaN(rawCasual) && rawCasual > MAX_CASUAL_LEAVE) {
+      return res.status(400).json({ error: `Allowed Casual Leave cannot exceed ${MAX_CASUAL_LEAVE} days.` });
+    }
+
+    const annual = Math.min(MAX_ANNUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawAnnual) ? MAX_ANNUAL_LEAVE : rawAnnual)));
+    const casual = Math.min(MAX_CASUAL_LEAVE, Math.max(0, roundToOneDecimal(isNaN(rawCasual) ? MAX_CASUAL_LEAVE : rawCasual)));
 
     const newEmp = await prisma.employee.create({
       data: {
@@ -588,6 +764,7 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
         allowedCasual: casual,
         remainingCasual: casual,
         shortLeavesTaken: 0,
+        shortLeaveResetMonth: getCurrentMonthString(),
         attendanceDate: getTodayString()
       }
     });
@@ -599,21 +776,69 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
   }
 });
 
-// 5. HR ONLY: Reduce/Update Remaining Leave Counts
+// 5. HR ONLY: Reduce/Update Remaining Leave Counts (Annual & Casual strictly deduct-only)
 app.patch('/api/employees/:id/remaining', requireActiveSession, async (req, res) => {
   const { id } = req.params;
-  const { remainingAnnual, remainingCasual, shortLeavesTaken, requesterRole } = req.body;
+  const { remainingAnnual, remainingCasual, shortLeavesTaken } = req.body;
 
-  if (requesterRole !== 'HR') {
+  if (!req.user || req.user.role !== 'HR') {
     return res.status(403).json({ error: 'Only HR is authorized to adjust remaining leave counts.' });
   }
 
-  const data = {};
-  if (remainingAnnual !== undefined) data.remainingAnnual = roundToOneDecimal(parseFloat(remainingAnnual) || 0);
-  if (remainingCasual !== undefined) data.remainingCasual = roundToOneDecimal(parseFloat(remainingCasual) || 0);
-  if (shortLeavesTaken !== undefined) data.shortLeavesTaken = Math.max(0, roundToOneDecimal(parseFloat(shortLeavesTaken) || 0));
-
   try {
+    let emp = await prisma.employee.findUnique({ where: { id } });
+    if (!emp) return res.status(404).json({ error: 'Employee not found' });
+
+    emp = await ensureDailyReset(emp);
+    const data = {};
+
+    if (remainingAnnual !== undefined) {
+      const parsed = parseFloat(remainingAnnual);
+      if (isNaN(parsed)) {
+        return res.status(400).json({ error: 'Invalid Annual Leave value.' });
+      }
+      const nextAnnual = roundToOneDecimal(parsed);
+      if (nextAnnual > MAX_ANNUAL_LEAVE) {
+        return res.status(400).json({ error: `Annual Leave cannot exceed the maximum limit of ${MAX_ANNUAL_LEAVE} days.` });
+      }
+      if (nextAnnual > emp.remainingAnnual) {
+        return res.status(400).json({ error: 'Annual Leave is deduct-only and cannot be increased manually. Use the Reset button to restore balances.' });
+      }
+      data.remainingAnnual = nextAnnual;
+    }
+
+    if (remainingCasual !== undefined) {
+      const parsed = parseFloat(remainingCasual);
+      if (isNaN(parsed)) {
+        return res.status(400).json({ error: 'Invalid Casual Leave value.' });
+      }
+      const nextCasual = roundToOneDecimal(parsed);
+      if (nextCasual > MAX_CASUAL_LEAVE) {
+        return res.status(400).json({ error: `Casual Leave cannot exceed the maximum limit of ${MAX_CASUAL_LEAVE} days.` });
+      }
+      if (nextCasual > emp.remainingCasual) {
+        return res.status(400).json({ error: 'Casual Leave is deduct-only and cannot be increased manually. Use the Reset button to restore balances.' });
+      }
+      data.remainingCasual = nextCasual;
+    }
+
+    if (shortLeavesTaken !== undefined) {
+      const parsed = parseFloat(shortLeavesTaken);
+      if (isNaN(parsed)) {
+        return res.status(400).json({ error: 'Invalid Short Leave value.' });
+      }
+      const nextShort = roundToOneDecimal(parsed);
+      if (nextShort < 0 || nextShort > MONTHLY_SHORT_LEAVE_LIMIT) {
+        return res.status(400).json({ error: `Short leaves taken must be between 0 and ${MONTHLY_SHORT_LEAVE_LIMIT} per month.` });
+      }
+      data.shortLeavesTaken = nextShort;
+    }
+
+    if (Object.keys(data).length === 0) {
+      const { password: _, ...empSafe } = emp;
+      return res.json(empSafe);
+    }
+
     const updated = await prisma.employee.update({ where: { id }, data });
     const { password: _, ...empSafe } = updated;
     res.json(empSafe);
@@ -622,13 +847,42 @@ app.patch('/api/employees/:id/remaining', requireActiveSession, async (req, res)
   }
 });
 
-// 6. HR ONLY: Quick Increment Short Leaves (+1)
+// 6. HR ONLY: Quick Increment Short Leaves (+1, capped at 2/month)
 app.post('/api/employees/:id/increment-short-leave', requireActiveSession, async (req, res) => {
   const { id } = req.params;
-  const { requesterRole } = req.body;
 
-  if (requesterRole !== 'HR') {
+  if (!req.user || req.user.role !== 'HR') {
     return res.status(403).json({ error: 'Only HR is authorized to increment short leaves.' });
+  }
+
+  try {
+    let emp = await prisma.employee.findUnique({ where: { id } });
+    if (!emp) return res.status(404).json({ error: 'Employee not found' });
+
+    emp = await ensureDailyReset(emp);
+    if (emp.shortLeavesTaken >= MONTHLY_SHORT_LEAVE_LIMIT) {
+      return res.status(400).json({ error: `Monthly short leave limit of ${MONTHLY_SHORT_LEAVE_LIMIT} has already been reached for this employee.` });
+    }
+
+    const updated = await prisma.employee.update({
+      where: { id },
+      data: {
+        shortLeavesTaken: Math.min(MONTHLY_SHORT_LEAVE_LIMIT, roundToOneDecimal(emp.shortLeavesTaken + 1))
+      }
+    });
+    const { password: _, ...empSafe } = updated;
+    res.json(empSafe);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to increment short leave' });
+  }
+});
+
+// 6b. ADMIN & HR: Manual Reset of Annual (14) and Casual (7) Leave Quotas
+app.post('/api/employees/:id/reset-leaves', requireActiveSession, async (req, res) => {
+  const { id } = req.params;
+
+  if (!req.user || !['ADMIN', 'HR'].includes(req.user.role)) {
+    return res.status(403).json({ error: 'Only Admin or HR is authorized to reset leave balances.' });
   }
 
   try {
@@ -638,12 +892,70 @@ app.post('/api/employees/:id/increment-short-leave', requireActiveSession, async
     emp = await ensureDailyReset(emp);
     const updated = await prisma.employee.update({
       where: { id },
-      data: { shortLeavesTaken: roundToOneDecimal(emp.shortLeavesTaken + 1) }
+      data: {
+        allowedAnnual: MAX_ANNUAL_LEAVE,
+        remainingAnnual: MAX_ANNUAL_LEAVE,
+        allowedCasual: MAX_CASUAL_LEAVE,
+        remainingCasual: MAX_CASUAL_LEAVE
+      }
     });
     const { password: _, ...empSafe } = updated;
     res.json(empSafe);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to increment short leave' });
+    res.status(500).json({ error: 'Failed to reset leave balances' });
+  }
+});
+
+// 6c. ADMIN & HR: Delete Employee Record and Dependent Relational Data
+app.delete('/api/employees/:id', requireActiveSession, async (req, res) => {
+  const { id } = req.params;
+
+  if (!req.user || !['ADMIN', 'HR'].includes(req.user.role)) {
+    return res.status(403).json({ error: 'Only Admin or HR is authorized to delete employee records.' });
+  }
+
+  try {
+    const actingUser = await prisma.employee.findUnique({
+      where: { id: req.user.id },
+      select: { id: true, role: true }
+    });
+    if (!actingUser || !['ADMIN', 'HR'].includes(actingUser.role)) {
+      return res.status(403).json({ error: 'Only Admin or HR is authorized to delete employee records.' });
+    }
+
+    if (req.user.id === id) {
+      return res.status(400).json({ error: 'You cannot delete your own active account.' });
+    }
+
+    const existing = await prisma.employee.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Employee not found' });
+    }
+
+    if (actingUser.role === 'HR' && existing.role === 'ADMIN') {
+      return res.status(403).json({ error: 'HR is not authorized to delete Admin accounts.' });
+    }
+
+    await prisma.$transaction([
+      prisma.leaveRequest.deleteMany({ where: { employeeId: id } }),
+      prisma.userSession.deleteMany({ where: { employeeId: id } }),
+      prisma.employee.delete({ where: { id } })
+    ]);
+
+    for (const [sessionKey, sessionState] of activeSessions.entries()) {
+      if (sessionState.employeeId === id) {
+        activeSessions.delete(sessionKey);
+      }
+    }
+
+    res.json({
+      status: 'ok',
+      message: 'Employee deleted successfully.',
+      deletedEmployeeId: id
+    });
+  } catch (error) {
+    console.error('Delete employee error:', error);
+    res.status(500).json({ error: 'Failed to delete employee: ' + error.message });
   }
 });
 
@@ -803,6 +1115,7 @@ app.post('/api/employees/:id/leave-request', requireActiveSession, async (req, r
 // 9. Get All Leave Requests (with Employee details)
 app.get('/api/leave-requests', requireActiveSession, async (req, res) => {
   try {
+    await ensureMonthlyShortLeaveResetAll();
     const requests = await prisma.leaveRequest.findMany({
       include: {
         employee: {
