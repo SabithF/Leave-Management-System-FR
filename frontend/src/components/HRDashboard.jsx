@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { UserPlus, Lock, Plus, Building2, Trash2, RotateCcw, Check } from 'lucide-react';
+import { UserPlus, Lock, Plus, Building2, Trash2, RotateCcw, Check, Search, X } from 'lucide-react';
 import {
   updateRemainingLeaves,
   incrementShortLeave,
@@ -15,6 +15,7 @@ const MONTHLY_SHORT_LEAVE_LIMIT = 2;
 export default function HRDashboard({ currentUser, employees, onRefresh, onOpenAddModal, onShowDialog }) {
   const [localRemaining, setLocalRemaining] = useState({});
   const [selectedDeptFilter, setSelectedDeptFilter] = useState('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
   const [busyEmpId, setBusyEmpId] = useState(null);
   const [savingField, setSavingField] = useState(null);
 
@@ -40,22 +41,35 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
     return [];
   };
 
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+
   const visibleEmployees = employees.filter((emp) => {
+    let matchesRoleScope = false;
     if (isAdminOrHR) {
-      if (selectedDeptFilter !== 'ALL' && emp.dept !== selectedDeptFilter) return false;
-      return true;
-    }
-    if (currentUser.role === 'MANAGER') {
-      return emp.dept === currentUser.dept && ['MANAGER', 'SUPERVISOR', 'EMPLOYEE'].includes(emp.role);
-    }
-    if (currentUser.role === 'SUPERVISOR') {
-      return (
+      matchesRoleScope = selectedDeptFilter === 'ALL' || emp.dept === selectedDeptFilter;
+    } else if (currentUser.role === 'MANAGER') {
+      matchesRoleScope =
+        emp.dept === currentUser.dept && ['MANAGER', 'SUPERVISOR', 'EMPLOYEE'].includes(emp.role);
+    } else if (currentUser.role === 'SUPERVISOR') {
+      matchesRoleScope =
         emp.dept === currentUser.dept &&
         emp.role === 'EMPLOYEE' &&
-        Number(emp.supervisorId) === Number(currentUser.id)
-      );
+        Number(emp.supervisorId) === Number(currentUser.id);
+    } else {
+      matchesRoleScope = emp.id === currentUser.id;
     }
-    return emp.id === currentUser.id;
+
+    if (!matchesRoleScope) return false;
+    if (!normalizedSearch) return true;
+
+    return (
+      (emp.name || '').toLowerCase().includes(normalizedSearch) ||
+      (emp.email || '').toLowerCase().includes(normalizedSearch) ||
+      String(emp.id).toLowerCase().includes(normalizedSearch) ||
+      (emp.dept || '').toLowerCase().includes(normalizedSearch) ||
+      (emp.role || '').toLowerCase().includes(normalizedSearch) ||
+      (emp.supervisor?.name || '').toLowerCase().includes(normalizedSearch)
+    );
   });
 
   const clearLocalField = (empId, field) => {
@@ -354,6 +368,29 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 w-full sm:w-auto">
+          <div className="relative w-full sm:w-56">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search name, email, ID..."
+              aria-label="Search staff records"
+              className="bg-white border border-slate-300 rounded-lg pl-9 pr-8 py-2 text-sm focus:ring-2 focus:ring-[#1178a4] focus:outline-none w-full"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                title="Clear search"
+                aria-label="Clear search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
           {isAdminOrHR && (
             <select
               value={selectedDeptFilter}
@@ -384,7 +421,7 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
       <div className="md:hidden space-y-3">
         {visibleEmployees.length === 0 ? (
           <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-8 text-center text-sm text-slate-500">
-            No staff records found for this view.
+            {normalizedSearch ? 'No staff records match your search.' : 'No staff records found for this view.'}
           </div>
         ) : (
           visibleEmployees.map((emp) => {
@@ -677,7 +714,7 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
               {visibleEmployees.length === 0 ? (
                 <tr>
                   <td colSpan={isAdminOrHR ? 10 : 9} className="text-center py-8 text-sm text-slate-500">
-                    No staff records found for this view.
+                    {normalizedSearch ? 'No staff records match your search.' : 'No staff records found for this view.'}
                   </td>
                 </tr>
               ) : (
