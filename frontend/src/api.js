@@ -164,6 +164,14 @@ export const deleteEmployee = async (id) => {
   });
 };
 
+export const assignEmployeeSupervisor = async (id, supervisorId) => {
+  return authFetch(`${API_BASE}/employees/${id}/supervisor`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ supervisorId })
+  });
+};
+
 export const markAttendance = async (id) => {
   return authFetch(`${API_BASE}/employees/${id}/attendance`, {
     method: 'POST'

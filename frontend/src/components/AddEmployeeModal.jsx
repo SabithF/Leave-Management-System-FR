@@ -4,18 +4,28 @@ import { addEmployee } from '../api';
 
 const DEPARTMENTS = ['Audit', 'Tax', 'Secretarial', 'HR', 'Accounting'];
 
-export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
+export default function AddEmployeeModal({ currentUser, employees = [], onClose, onSuccess }) {
   const isDeptLocked = ['MANAGER', 'SUPERVISOR'].includes(currentUser.role);
+  const isSupervisorCreator = currentUser.role === 'SUPERVISOR';
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState('EMPLOYEE');
   const [dept, setDept] = useState(isDeptLocked ? currentUser.dept : 'Audit');
+  const [supervisorId, setSupervisorId] = useState(
+    isSupervisorCreator ? String(currentUser.id) : ''
+  );
   const [annual, setAnnual] = useState(14);
   const [casual, setCasual] = useState(7);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const selectedDept = isDeptLocked ? currentUser.dept : dept;
+  const departmentSupervisors = employees.filter(
+    (emp) => emp.role === 'SUPERVISOR' && emp.dept === selectedDept
+  );
+  const availableAdmins = employees.filter((emp) => emp.role === 'ADMIN');
 
   const availableRoles = () => {
     if (currentUser.role === 'SUPERVISOR') {
@@ -61,7 +71,19 @@ export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
         email,
         password,
         role,
-        dept: isDeptLocked ? currentUser.dept : dept,
+        dept: selectedDept,
+        supervisorId:
+          role === 'EMPLOYEE'
+            ? isSupervisorCreator
+              ? Number(currentUser.id)
+              : supervisorId
+              ? Number(supervisorId)
+              : null
+            : ['SUPERVISOR', 'MANAGER'].includes(role) && ['ADMIN', 'HR'].includes(currentUser.role)
+            ? supervisorId
+              ? Number(supervisorId)
+              : null
+            : null,
         allowedAnnual: annual,
         allowedCasual: casual,
         creatorRole: currentUser.role,
@@ -148,7 +170,15 @@ export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
               </label>
               <select
                 value={role}
-                onChange={(e) => setRole(e.target.value)}
+                onChange={(e) => {
+                  const nextRole = e.target.value;
+                  setRole(nextRole);
+                  setSupervisorId(
+                    isSupervisorCreator && nextRole === 'EMPLOYEE'
+                      ? String(currentUser.id)
+                      : ''
+                  );
+                }}
                 className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-slate-50 focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
               >
                 {availableRoles().map((r) => (
@@ -163,9 +193,12 @@ export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
                 Department
               </label>
               <select
-                value={isDeptLocked ? currentUser.dept : dept}
+                value={selectedDept}
                 disabled={isDeptLocked}
-                onChange={(e) => setDept(e.target.value)}
+                onChange={(e) => {
+                  setDept(e.target.value);
+                  if (!isSupervisorCreator) setSupervisorId('');
+                }}
                 className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-slate-50 disabled:opacity-60 focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
               >
                 {DEPARTMENTS.map((d) => (
@@ -176,6 +209,52 @@ export default function AddEmployeeModal({ currentUser, onClose, onSuccess }) {
               </select>
             </div>
           </div>
+
+          {role === 'EMPLOYEE' && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">
+                Assign Supervisor
+              </label>
+              {isSupervisorCreator ? (
+                <div className="w-full border border-sky-200 bg-sky-50 text-[#0e6388] rounded-lg px-3 py-2 text-xs font-semibold">
+                  Automatically assigned to you ({currentUser.name} &bull; {currentUser.dept})
+                </div>
+              ) : (
+                <select
+                  value={supervisorId}
+                  onChange={(e) => setSupervisorId(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-slate-50 focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
+                >
+                  <option value="">Unassigned (Direct to Manager)</option>
+                  {departmentSupervisors.map((sup) => (
+                    <option key={sup.id} value={sup.id}>
+                      {sup.name} ({sup.email})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
+          {['SUPERVISOR', 'MANAGER'].includes(role) && ['ADMIN', 'HR'].includes(currentUser.role) && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">
+                Assign Admin (Supervisor)
+              </label>
+              <select
+                value={supervisorId}
+                onChange={(e) => setSupervisorId(e.target.value)}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-slate-50 focus:ring-2 focus:ring-[#1178a4] focus:outline-none"
+              >
+                <option value="">Unassigned</option>
+                {availableAdmins.map((adm) => (
+                  <option key={adm.id} value={adm.id}>
+                    {adm.name} ({adm.email})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div className="p-3 bg-sky-50 rounded-xl border border-sky-200 text-xs text-[#0e6388] space-y-1">
             <p className="font-bold flex items-center gap-1.5">

@@ -44,7 +44,17 @@ export default function LeaveApprovals({ currentUser, leaveRequests, onRefresh, 
 
   const visibleRequests = leaveRequests.filter((req) => {
     if (isAdminOrHR) return true;
-    return req.employee?.dept === currentUser.dept;
+    if (currentUser.role === 'MANAGER') {
+      return req.employee?.dept === currentUser.dept;
+    }
+    if (currentUser.role === 'SUPERVISOR') {
+      return (
+        req.employee?.dept === currentUser.dept &&
+        req.employee?.role === 'EMPLOYEE' &&
+        Number(req.employee?.supervisorId) === Number(currentUser.id)
+      );
+    }
+    return false;
   });
 
   const canApproveRequest = (req) => {
@@ -60,7 +70,8 @@ export default function LeaveApprovals({ currentUser, leaveRequests, onRefresh, 
     if (
       currentUser.role === 'SUPERVISOR' &&
       req.employee?.dept === currentUser.dept &&
-      req.employee?.role === 'EMPLOYEE'
+      req.employee?.role === 'EMPLOYEE' &&
+      Number(req.employee?.supervisorId) === Number(currentUser.id)
     ) {
       return true;
     }
@@ -73,6 +84,7 @@ export default function LeaveApprovals({ currentUser, leaveRequests, onRefresh, 
     try {
       const res = await updateLeaveRequestStatus(reqId, {
         status,
+        approverId: currentUser.id,
         approverName: currentUser.name,
         approverRole: currentUser.role,
         approverDept: currentUser.dept
@@ -130,6 +142,7 @@ export default function LeaveApprovals({ currentUser, leaveRequests, onRefresh, 
     setSendingProofRequest(true);
     try {
       const res = await requestLeaveProof(proofModalRequest.id, {
+        approverId: currentUser.id,
         approverName: currentUser.name,
         approverRole: currentUser.role,
         approverDept: currentUser.dept,
@@ -188,7 +201,11 @@ export default function LeaveApprovals({ currentUser, leaveRequests, onRefresh, 
     <div className="space-y-5 sm:space-y-6">
       <div>
         <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
-          {isAdminOrHR ? 'All Company Leave Requests & Approvals' : `${currentUser.dept} Department Leave Approvals`}
+          {isAdminOrHR
+            ? 'All Company Leave Requests & Approvals'
+            : currentUser.role === 'SUPERVISOR'
+            ? 'Assigned Staff Leave Approvals'
+            : `${currentUser.dept} Department Leave Approvals`}
         </h2>
         <p className="text-xs sm:text-sm text-slate-500 mt-1">
           Click on any leave request row to view full employee, supporting evidence, and quota details. Supervisors and Department Managers approve department requests or request supporting proof.

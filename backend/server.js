@@ -54,6 +54,10 @@ const ensureSessionTable = async () => {
     ALTER TABLE "Employee"
       ADD COLUMN IF NOT EXISTS "shortLeaveResetMonth" TEXT;
   `);
+  await runSafeDDL(`
+    ALTER TABLE "Employee"
+      ADD COLUMN IF NOT EXISTS "supervisorId" INTEGER;
+  `);
   await ensureMonthlyShortLeaveResetAll(true);
 };
 
@@ -249,17 +253,27 @@ const ensureDailyReset = async (emp) => {
     }
   }
 
+  if (emp.supervisor !== undefined && result.supervisor === undefined) {
+    result.supervisor = emp.supervisor;
+  }
+
   return result;
 };
 
 // Creates an Employee row safely even if a cached Prisma Client predates shortLeaveResetMonth
 const createEmployeeWithResetMonth = async (data) => {
   try {
-    return await prisma.employee.create({ data });
+    return await prisma.employee.create({
+      data,
+      include: { supervisor: { select: { id: true, name: true, email: true } } }
+    });
   } catch (err) {
     if (String(err.message || '').includes('shortLeaveResetMonth')) {
       const { shortLeaveResetMonth, ...fallbackData } = data;
-      const created = await prisma.employee.create({ data: fallbackData });
+      const created = await prisma.employee.create({
+        data: fallbackData,
+        include: { supervisor: { select: { id: true, name: true, email: true } } }
+      });
       if (shortLeaveResetMonth) {
         try {
           await prisma.$executeRaw`
@@ -273,6 +287,27 @@ const createEmployeeWithResetMonth = async (data) => {
     }
     throw err;
   }
+};
+
+// Queries all active HR staff emails from PostgreSQL (with env fallback)
+const getHrNotificationRecipients = async () => {
+  try {
+    const hrStaff = await prisma.employee.findMany({
+      where: { role: 'HR' },
+      select: { email: true, name: true }
+    });
+    const emails = [...new Set(
+      hrStaff
+        .map((h) => String(h.email || '').trim().toLowerCase())
+        .filter(Boolean)
+    )];
+    if (emails.length > 0) return emails;
+  } catch (err) {
+    console.warn('Could not query HR staff emails:', err.message);
+  }
+  return process.env.HR_NOTIFICATION_EMAIL
+    ? [String(process.env.HR_NOTIFICATION_EMAIL).trim()]
+    : [];
 };
 
 // Health Check Endpoint
@@ -760,10 +795,38 @@ app.patch('/api/auth/credentials', requireActiveSession, async (req, res) => {
 
 // ================= EMPLOYEE & HIERARCHY ROUTES =================
 
-// 3. Get All Employees
+// 3. Get All Employees (Scoped by Role + Includes Assigned Supervisor)
 app.get('/api/employees', requireActiveSession, async (req, res) => {
   try {
-    let employees = await prisma.employee.findMany({ orderBy: { name: 'asc' } });
+    const actingId = parseEmployeeId(req.user?.id);
+    const role = req.user?.role;
+    const dept = req.user?.dept;
+
+    let whereClause = {};
+    if (['ADMIN', 'HR'].includes(role)) {
+      whereClause = {};
+    } else if (role === 'MANAGER') {
+      whereClause = { dept };
+    } else if (role === 'SUPERVISOR' && actingId !== null) {
+      whereClause = {
+        OR: [
+          { id: actingId },
+          { supervisorId: actingId, dept }
+        ]
+      };
+    } else if (actingId !== null) {
+      whereClause = { id: actingId };
+    }
+
+    let employees = await prisma.employee.findMany({
+      where: whereClause,
+      include: {
+        supervisor: {
+          select: { id: true, name: true, email: true }
+        }
+      },
+      orderBy: { name: 'asc' }
+    });
     employees = await Promise.all(employees.map(ensureDailyReset));
     const sanitized = employees.map(({ password, ...u }) => u);
     res.json(sanitized);
@@ -774,20 +837,23 @@ app.get('/api/employees', requireActiveSession, async (req, res) => {
 
 // 4. Add Staff Credentials (By HR, Managers, Supervisors, or Admin)
 app.post('/api/employees', requireActiveSession, async (req, res) => {
-  const { name, email, password, role, dept, allowedAnnual, allowedCasual, creatorRole, creatorDept } = req.body;
+  const { name, email, password, role, dept, allowedAnnual, allowedCasual, creatorRole, creatorDept, supervisorId } = req.body;
 
   if (!name || !email || !password || !role || !dept) {
     return res.status(400).json({ error: 'Name, Email, Password, Role, and Department are required.' });
   }
 
+  const effectiveCreatorRole = req.user?.role || creatorRole;
+  const effectiveCreatorDept = req.user?.dept || creatorDept;
+
   // Enforce hierarchy permissions when adding staff
   if (role === 'ADMIN' && (!req.user || req.user.role !== 'ADMIN')) {
     return res.status(403).json({ error: 'Only Admin is authorized to create Admin accounts.' });
   }
-  if (creatorRole === 'SUPERVISOR' && (dept !== creatorDept || role !== 'EMPLOYEE')) {
+  if (effectiveCreatorRole === 'SUPERVISOR' && (dept !== effectiveCreatorDept || role !== 'EMPLOYEE')) {
     return res.status(403).json({ error: 'Supervisors can only add Employees to their own department.' });
   }
-  if (creatorRole === 'MANAGER' && (dept !== creatorDept || !['SUPERVISOR', 'EMPLOYEE'].includes(role))) {
+  if (effectiveCreatorRole === 'MANAGER' && (dept !== effectiveCreatorDept || !['SUPERVISOR', 'EMPLOYEE'].includes(role))) {
     return res.status(403).json({ error: 'Managers can only add Supervisors or Employees to their own department.' });
   }
 
@@ -807,6 +873,49 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
         return res.status(400).json({
           error: `The ${dept} department already has a Manager (${existingManager.name}).`
         });
+      }
+    }
+
+    // Resolve optional Supervisor assignment (EMPLOYEE -> same-dept SUPERVISOR; SUPERVISOR/MANAGER -> any ADMIN)
+    let resolvedSupervisorId = null;
+    if (role === 'EMPLOYEE') {
+      if (effectiveCreatorRole === 'SUPERVISOR') {
+        const supSelfId = parseEmployeeId(req.user?.id);
+        if (supSelfId === null) {
+          return res.status(400).json({ error: 'Invalid supervisor account ID.' });
+        }
+        resolvedSupervisorId = supSelfId;
+      } else if (supervisorId !== undefined && supervisorId !== null && String(supervisorId).trim() !== '') {
+        const parsedSupId = parseEmployeeId(supervisorId);
+        if (parsedSupId === null) {
+          return res.status(400).json({ error: 'Invalid supervisor ID selected.' });
+        }
+        const selectedSupervisor = await prisma.employee.findUnique({
+          where: { id: parsedSupId },
+          select: { id: true, role: true, dept: true }
+        });
+        if (!selectedSupervisor || selectedSupervisor.role !== 'SUPERVISOR' || selectedSupervisor.dept !== dept) {
+          return res.status(400).json({ error: `Selected supervisor must be a SUPERVISOR in the ${dept} department.` });
+        }
+        resolvedSupervisorId = selectedSupervisor.id;
+      }
+    } else if (['SUPERVISOR', 'MANAGER'].includes(role)) {
+      if (supervisorId !== undefined && supervisorId !== null && String(supervisorId).trim() !== '') {
+        if (!['ADMIN', 'HR'].includes(effectiveCreatorRole)) {
+          return res.status(403).json({ error: 'Only Admin or HR can assign an Admin to Supervisors or Managers.' });
+        }
+        const parsedAdminId = parseEmployeeId(supervisorId);
+        if (parsedAdminId === null) {
+          return res.status(400).json({ error: 'Invalid Admin ID selected.' });
+        }
+        const selectedAdmin = await prisma.employee.findUnique({
+          where: { id: parsedAdminId },
+          select: { id: true, role: true }
+        });
+        if (!selectedAdmin || selectedAdmin.role !== 'ADMIN') {
+          return res.status(400).json({ error: 'Supervisors and Managers can only be assigned under an active Admin.' });
+        }
+        resolvedSupervisorId = selectedAdmin.id;
       }
     }
 
@@ -830,6 +939,7 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
       password: hashedPassword,
       role,
       dept,
+      supervisorId: resolvedSupervisorId,
       allowedAnnual: annual,
       remainingAnnual: annual,
       allowedCasual: casual,
@@ -843,6 +953,75 @@ app.post('/api/employees', requireActiveSession, async (req, res) => {
     res.status(201).json(empSafe);
   } catch (error) {
     res.status(500).json({ error: 'Failed to create employee: ' + error.message });
+  }
+});
+
+// 4b. ADMIN, HR & DEPT MANAGER: Assign or Reassign Employee's Supervisor
+app.patch('/api/employees/:id/supervisor', requireActiveSession, async (req, res) => {
+  const empId = parseEmployeeId(req.params.id);
+  const { supervisorId } = req.body;
+
+  if (!req.user || !['ADMIN', 'HR', 'MANAGER'].includes(req.user.role)) {
+    return res.status(403).json({ error: 'Only Admin, HR, or Department Managers can assign supervisors.' });
+  }
+
+  if (empId === null) {
+    return res.status(400).json({ error: 'Invalid employee ID.' });
+  }
+
+  try {
+    const emp = await prisma.employee.findUnique({ where: { id: empId } });
+    if (!emp) {
+      return res.status(404).json({ error: 'Employee not found.' });
+    }
+
+    if (!['EMPLOYEE', 'SUPERVISOR', 'MANAGER'].includes(emp.role)) {
+      return res.status(400).json({ error: 'Supervisors can only be assigned to Employee, Supervisor, or Manager accounts.' });
+    }
+
+    if (['SUPERVISOR', 'MANAGER'].includes(emp.role)) {
+      if (!['ADMIN', 'HR'].includes(req.user.role)) {
+        return res.status(403).json({ error: 'Only Admin or HR can assign an Admin to Supervisors or Managers.' });
+      }
+    } else if (req.user.role === 'MANAGER' && emp.dept !== req.user.dept) {
+      return res.status(403).json({ error: 'Department Managers can only assign supervisors within their own department.' });
+    }
+
+    let nextSupervisorId = null;
+    if (supervisorId !== undefined && supervisorId !== null && String(supervisorId).trim() !== '') {
+      const supId = parseEmployeeId(supervisorId);
+      if (supId === null) {
+        return res.status(400).json({ error: 'Invalid supervisor ID.' });
+      }
+      const sup = await prisma.employee.findUnique({
+        where: { id: supId },
+        select: { id: true, role: true, dept: true }
+      });
+
+      if (['SUPERVISOR', 'MANAGER'].includes(emp.role)) {
+        if (!sup || sup.role !== 'ADMIN') {
+          return res.status(400).json({ error: 'Selected user must hold the ADMIN role.' });
+        }
+      } else if (!sup || sup.role !== 'SUPERVISOR' || sup.dept !== emp.dept) {
+        return res.status(400).json({ error: `Supervisor must belong to the ${emp.dept} department and hold the SUPERVISOR role.` });
+      }
+      nextSupervisorId = sup.id;
+    }
+
+    const updated = await prisma.employee.update({
+      where: { id: empId },
+      data: { supervisorId: nextSupervisorId },
+      include: {
+        supervisor: {
+          select: { id: true, name: true, email: true }
+        }
+      }
+    });
+
+    const { password: _, ...empSafe } = updated;
+    res.json(empSafe);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to update supervisor assignment: ' + error.message });
   }
 });
 
@@ -1024,6 +1203,7 @@ app.delete('/api/employees/:id', requireActiveSession, async (req, res) => {
     }
 
     await prisma.$transaction([
+      prisma.employee.updateMany({ where: { supervisorId: empId }, data: { supervisorId: null } }),
       prisma.leaveRequest.deleteMany({ where: { employeeId: empId } }),
       prisma.userSession.deleteMany({ where: { employeeId: empId } }),
       prisma.employee.delete({ where: { id: empId } })
@@ -1171,6 +1351,7 @@ app.post('/api/employees/:id/leave-request', requireActiveSession, async (req, r
     });
 
     // Notify HR via Email for every leave requested (including supporting attachment if any)
+    const hrRecipients = await getHrNotificationRecipients();
     const emailResult = await sendLeaveNotificationEmail({
       eventType: 'LEAVE_REQUESTED',
       employee: emp,
@@ -1183,7 +1364,8 @@ app.post('/api/employees/:id/leave-request', requireActiveSession, async (req, r
       exceededBy,
       reason,
       attachmentName,
-      attachmentData
+      attachmentData,
+      recipients: hrRecipients
     });
 
     const { password: _, ...empSafe } = emp;
@@ -1207,11 +1389,33 @@ app.post('/api/employees/:id/leave-request', requireActiveSession, async (req, r
   }
 });
 
-// 9. Get All Leave Requests (with Employee details)
+// 9. Get All Leave Requests (Scoped by Role + Includes Employee & Supervisor details)
 app.get('/api/leave-requests', requireActiveSession, async (req, res) => {
   try {
     await ensureMonthlyShortLeaveResetAll();
+
+    const actingId = parseEmployeeId(req.user?.id);
+    const role = req.user?.role;
+    const dept = req.user?.dept;
+
+    let whereClause = {};
+    if (['ADMIN', 'HR'].includes(role)) {
+      whereClause = {};
+    } else if (role === 'MANAGER') {
+      whereClause = { employee: { dept } };
+    } else if (role === 'SUPERVISOR' && actingId !== null) {
+      whereClause = {
+        OR: [
+          { employeeId: actingId },
+          { employee: { supervisorId: actingId, dept } }
+        ]
+      };
+    } else if (actingId !== null) {
+      whereClause = { employeeId: actingId };
+    }
+
     const requests = await prisma.leaveRequest.findMany({
+      where: whereClause,
       include: {
         employee: {
           select: {
@@ -1220,6 +1424,10 @@ app.get('/api/leave-requests', requireActiveSession, async (req, res) => {
             email: true,
             role: true,
             dept: true,
+            supervisorId: true,
+            supervisor: {
+              select: { id: true, name: true, email: true }
+            },
             remainingAnnual: true,
             remainingCasual: true,
             shortLeavesTaken: true
@@ -1234,10 +1442,10 @@ app.get('/api/leave-requests', requireActiveSession, async (req, res) => {
   }
 });
 
-// 10. Approve or Reject Leave Request (Supervisors, Managers, Admin) & Notify HR
+// 10. Approve or Reject Leave Request (Assigned Supervisors, Department Managers, Admin) & Notify All HR Staff
 app.patch('/api/leave-requests/:reqId/status', requireActiveSession, async (req, res) => {
   const { reqId } = req.params;
-  const { status, approverName, approverRole, approverDept } = req.body; // 'APPROVED' | 'REJECTED'
+  const { status, approverName, approverRole, approverDept, approverId } = req.body; // 'APPROVED' | 'REJECTED'
 
   if (!['APPROVED', 'REJECTED'].includes(status)) {
     return res.status(400).json({ error: 'Invalid status' });
@@ -1251,34 +1459,66 @@ app.patch('/api/leave-requests/:reqId/status', requireActiveSession, async (req,
 
     if (!leaveReq) return res.status(404).json({ error: 'Leave request not found' });
 
-    // Enforce departmental approval hierarchy
-    if (['SUPERVISOR', 'MANAGER'].includes(approverRole)) {
-      if (leaveReq.employee.dept !== approverDept) {
+    if (leaveReq.status !== 'PENDING') {
+      return res.status(400).json({ error: `This leave request has already been ${leaveReq.status.toLowerCase()}.` });
+    }
+
+    const actingId = parseEmployeeId(req.user?.id ?? approverId);
+    const actingRole = req.user?.role || approverRole;
+    const actingName = req.user?.name || approverName;
+    const actingDept = req.user?.dept || approverDept;
+
+    // Enforce dual approval authorization (Supervisor for assigned staff OR Department Manager for dept OR Admin)
+    if (actingRole === 'MANAGER') {
+      if (leaveReq.employee.dept !== actingDept) {
         return res.status(403).json({ error: 'You can only approve/reject leave requests for your own department.' });
       }
-      if (approverRole === 'SUPERVISOR' && leaveReq.employee.role !== 'EMPLOYEE') {
-        return res.status(403).json({ error: 'Supervisors can only approve/reject requests from department Employees.' });
+    } else if (actingRole === 'SUPERVISOR') {
+      if (leaveReq.employee.dept !== actingDept) {
+        return res.status(403).json({ error: 'You can only approve/reject leave requests for your own department.' });
       }
-    } else if (approverRole !== 'ADMIN') {
-      return res.status(403).json({ error: 'Only Supervisors, Department Managers, or Admin can approve/reject requests.' });
+      if (leaveReq.employee.role !== 'EMPLOYEE' || Number(leaveReq.employee.supervisorId) !== actingId) {
+        return res.status(403).json({ error: 'Supervisors can only approve/reject leave requests from employees assigned to them.' });
+      }
+    } else if (actingRole !== 'ADMIN') {
+      return res.status(403).json({ error: 'Only Assigned Supervisors, Department Managers, or Admin can approve/reject requests.' });
     }
 
     const updatedReq = await prisma.leaveRequest.update({
       where: { id: parseInt(reqId, 10) },
       data: {
         status,
-        approvedBy: `${approverName} (${approverRole})`
+        approvedBy: `${actingName} (${actingRole})`
       },
-      include: { employee: true }
+      include: {
+        employee: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            dept: true,
+            supervisorId: true,
+            supervisor: {
+              select: { id: true, name: true, email: true }
+            },
+            remainingAnnual: true,
+            remainingCasual: true,
+            shortLeavesTaken: true
+          }
+        }
+      }
     });
 
-    // Notify HR when approved so HR can manually reduce the employee's remaining balance
+    // Notify all HR staff in DB when approved so HR can manually deduct the employee's remaining balance
     if (status === 'APPROVED') {
       const emp = updatedReq.employee;
       const currentRemaining =
         updatedReq.leaveType === 'Annual Leave' ? emp.remainingAnnual :
         updatedReq.leaveType === 'Casual Leave' ? emp.remainingCasual :
         Math.max(0, MONTHLY_SHORT_LEAVE_LIMIT - emp.shortLeavesTaken);
+
+      const hrRecipients = await getHrNotificationRecipients();
 
       await sendLeaveNotificationEmail({
         eventType: 'LEAVE_APPROVED',
@@ -1293,7 +1533,8 @@ app.patch('/api/leave-requests/:reqId/status', requireActiveSession, async (req,
         reason: updatedReq.reason,
         attachmentName: updatedReq.attachmentName,
         attachmentData: updatedReq.attachmentData,
-        approvedBy: `${approverName} (${approverRole})`
+        approvedBy: `${actingName} (${actingRole})`,
+        recipients: hrRecipients
       });
     }
 
@@ -1303,10 +1544,10 @@ app.patch('/api/leave-requests/:reqId/status', requireActiveSession, async (req,
   }
 });
 
-// 11. Request Proof / Supporting Evidence (Supervisors, Managers, Admin)
+// 11. Request Proof / Supporting Evidence (Assigned Supervisors, Department Managers, Admin)
 app.patch('/api/leave-requests/:reqId/request-proof', requireActiveSession, async (req, res) => {
   const { reqId } = req.params;
-  const { approverName, approverRole, approverDept, proofRequestNote } = req.body;
+  const { approverName, approverRole, approverDept, approverId, proofRequestNote } = req.body;
 
   try {
     const leaveReq = await prisma.leaveRequest.findUnique({
@@ -1320,19 +1561,28 @@ app.patch('/api/leave-requests/:reqId/request-proof', requireActiveSession, asyn
       return res.status(400).json({ error: 'Proof can only be requested for pending leave requests.' });
     }
 
-    // Enforce exact same departmental approval hierarchy
-    if (['SUPERVISOR', 'MANAGER'].includes(approverRole)) {
-      if (leaveReq.employee.dept !== approverDept) {
+    const actingId = parseEmployeeId(req.user?.id ?? approverId);
+    const actingRole = req.user?.role || approverRole;
+    const actingName = req.user?.name || approverName;
+    const actingDept = req.user?.dept || approverDept;
+
+    // Enforce exact same supervisor assignment & departmental hierarchy
+    if (actingRole === 'MANAGER') {
+      if (leaveReq.employee.dept !== actingDept) {
         return res.status(403).json({ error: 'You can only request proof for leave requests in your own department.' });
       }
-      if (approverRole === 'SUPERVISOR' && leaveReq.employee.role !== 'EMPLOYEE') {
-        return res.status(403).json({ error: 'Supervisors can only request proof from department Employees.' });
-      }
-      if (approverRole === 'MANAGER' && !['SUPERVISOR', 'EMPLOYEE'].includes(leaveReq.employee.role)) {
+      if (!['SUPERVISOR', 'EMPLOYEE'].includes(leaveReq.employee.role)) {
         return res.status(403).json({ error: 'Managers can only request proof from department Supervisors or Employees.' });
       }
-    } else if (approverRole !== 'ADMIN') {
-      return res.status(403).json({ error: 'Only Supervisors, Department Managers, or Admin can request proof.' });
+    } else if (actingRole === 'SUPERVISOR') {
+      if (leaveReq.employee.dept !== actingDept) {
+        return res.status(403).json({ error: 'You can only request proof for leave requests in your own department.' });
+      }
+      if (leaveReq.employee.role !== 'EMPLOYEE' || Number(leaveReq.employee.supervisorId) !== actingId) {
+        return res.status(403).json({ error: 'Supervisors can only request proof from employees assigned to them.' });
+      }
+    } else if (actingRole !== 'ADMIN') {
+      return res.status(403).json({ error: 'Only Assigned Supervisors, Department Managers, or Admin can request proof.' });
     }
 
     const updatedReq = await prisma.leaveRequest.update({
@@ -1341,7 +1591,7 @@ app.patch('/api/leave-requests/:reqId/request-proof', requireActiveSession, asyn
         proofRequested: true,
         proofStatus: 'REQUESTED',
         proofRequestNote: proofRequestNote ? String(proofRequestNote).trim() : null,
-        proofRequestedBy: `${approverName} (${approverRole})`
+        proofRequestedBy: `${actingName} (${actingRole})`
       },
       include: {
         employee: {
@@ -1351,6 +1601,10 @@ app.patch('/api/leave-requests/:reqId/request-proof', requireActiveSession, asyn
             email: true,
             role: true,
             dept: true,
+            supervisorId: true,
+            supervisor: {
+              select: { id: true, name: true, email: true }
+            },
             remainingAnnual: true,
             remainingCasual: true,
             shortLeavesTaken: true
@@ -1403,6 +1657,10 @@ app.patch('/api/leave-requests/:reqId/upload-proof', requireActiveSession, async
             email: true,
             role: true,
             dept: true,
+            supervisorId: true,
+            supervisor: {
+              select: { id: true, name: true, email: true }
+            },
             remainingAnnual: true,
             remainingCasual: true,
             shortLeavesTaken: true

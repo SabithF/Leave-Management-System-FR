@@ -367,6 +367,7 @@ export default function App() {
       {isAddModalOpen && (
         <AddEmployeeModal
           currentUser={currentUser}
+          employees={employees}
           onClose={() => setIsAddModalOpen(false)}
           onSuccess={loadData}
         />

@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
 import { UserPlus, Lock, Plus, Building2, Trash2, RotateCcw, Check } from 'lucide-react';
-import { updateRemainingLeaves, incrementShortLeave, deleteEmployee, resetEmployeeLeaves } from '../api';
+import {
+  updateRemainingLeaves,
+  incrementShortLeave,
+  deleteEmployee,
+  resetEmployeeLeaves,
+  assignEmployeeSupervisor
+} from '../api';
 
 const MAX_ANNUAL_LEAVE = 14;
 const MAX_CASUAL_LEAVE = 7;
@@ -15,6 +21,24 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
   const isHR = currentUser.role === 'HR';
   const isAdminOrHR = ['ADMIN', 'HR'].includes(currentUser.role);
   const canDeleteEmployee = (emp) => currentUser.role === 'ADMIN' || (isHR && emp.role !== 'ADMIN');
+  const canAssignSupervisor = (emp) => {
+    if (emp.role === 'EMPLOYEE') {
+      return isAdminOrHR || (currentUser.role === 'MANAGER' && emp.dept === currentUser.dept);
+    }
+    if (['SUPERVISOR', 'MANAGER'].includes(emp.role)) {
+      return isAdminOrHR;
+    }
+    return false;
+  };
+  const getAssignableSupervisors = (emp) => {
+    if (emp.role === 'EMPLOYEE') {
+      return employees.filter((s) => s.role === 'SUPERVISOR' && s.dept === emp.dept);
+    }
+    if (['SUPERVISOR', 'MANAGER'].includes(emp.role)) {
+      return employees.filter((s) => s.role === 'ADMIN');
+    }
+    return [];
+  };
 
   const visibleEmployees = employees.filter((emp) => {
     if (isAdminOrHR) {
@@ -25,7 +49,11 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
       return emp.dept === currentUser.dept && ['MANAGER', 'SUPERVISOR', 'EMPLOYEE'].includes(emp.role);
     }
     if (currentUser.role === 'SUPERVISOR') {
-      return emp.dept === currentUser.dept && ['SUPERVISOR', 'EMPLOYEE'].includes(emp.role);
+      return (
+        emp.dept === currentUser.dept &&
+        emp.role === 'EMPLOYEE' &&
+        Number(emp.supervisorId) === Number(currentUser.id)
+      );
     }
     return emp.id === currentUser.id;
   });
@@ -274,12 +302,49 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
     }
   };
 
+  const handleAssignSupervisor = async (emp, newSupValue) => {
+    if (!canAssignSupervisor(emp)) return;
+    setBusyEmpId(emp.id);
+    try {
+      const nextSupervisorId = newSupValue ? Number(newSupValue) : null;
+      const res = await assignEmployeeSupervisor(emp.id, nextSupervisorId);
+      if (res.error) {
+        onShowDialog({
+          type: 'error',
+          title: 'Assignment Failed',
+          message: res.error
+        });
+      } else {
+        onShowDialog({
+          type: 'success',
+          title: 'Supervisor Updated',
+          message: res.supervisor
+            ? `${emp.name} is now assigned under ${res.supervisor.name}.`
+            : `${emp.name} is now unassigned${emp.role === 'EMPLOYEE' ? ' (Direct to Manager)' : ''}.`
+        });
+      }
+      onRefresh();
+    } catch (err) {
+      onShowDialog({
+        type: 'error',
+        title: 'Assignment Error',
+        message: 'Failed to update supervisor assignment.'
+      });
+    } finally {
+      setBusyEmpId(null);
+    }
+  };
+
   return (
     <div className="space-y-5 sm:space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
-            {isAdminOrHR ? 'Company-Wide Staff & Leave Records' : `${currentUser.dept} Department Staff Records`}
+            {isAdminOrHR
+              ? 'Company-Wide Staff & Leave Records'
+              : currentUser.role === 'SUPERVISOR'
+              ? 'Assigned Staff & Leave Records'
+              : `${currentUser.dept} Department Staff Records`}
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
             {isHR
@@ -386,6 +451,43 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                     )}
                   </div>
                 </div>
+
+                {/* Assigned Supervisor (Employee, Supervisor, Manager rows) */}
+                {['EMPLOYEE', 'SUPERVISOR', 'MANAGER'].includes(emp.role) && (
+                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 text-xs">
+                    <span className="font-semibold text-slate-500 whitespace-nowrap">
+                      {emp.role === 'EMPLOYEE' ? 'Supervisor:' : 'Reports To:'}
+                    </span>
+                    {canAssignSupervisor(emp) ? (
+                      <select
+                        value={emp.supervisorId ?? ''}
+                        disabled={busyEmpId === emp.id}
+                        onChange={(e) => handleAssignSupervisor(emp, e.target.value)}
+                        aria-label={`Assign supervisor for ${emp.name}`}
+                        className="bg-slate-50 border border-slate-300 rounded-lg px-2 py-1 text-xs font-medium focus:ring-2 focus:ring-[#1178a4] focus:outline-none max-w-[190px] disabled:opacity-50"
+                      >
+                        <option value="">
+                          {emp.role === 'EMPLOYEE' ? 'Unassigned (Direct to Manager)' : 'Unassigned (No Admin)'}
+                        </option>
+                        {getAssignableSupervisors(emp).map((sup) => (
+                          <option key={sup.id} value={sup.id}>
+                            {emp.role === 'EMPLOYEE' ? sup.name : `${sup.name} (Admin)`}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-50 text-[#1178a4] border border-sky-200 whitespace-nowrap">
+                        {emp.supervisor
+                          ? emp.role === 'EMPLOYEE'
+                            ? emp.supervisor.name
+                            : `${emp.supervisor.name} (Admin)`
+                          : emp.role === 'EMPLOYEE'
+                          ? 'Direct to Manager'
+                          : 'Unassigned'}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {/* 3-Column Leave Quota Grid */}
                 <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100">
@@ -559,6 +661,7 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
               <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600 uppercase tracking-wider">
                 <th className="px-4 sm:px-5 py-3.5 whitespace-nowrap">Staff Member</th>
                 <th className="px-4 py-3.5 whitespace-nowrap">Role & Dept</th>
+                <th className="px-4 py-3.5 whitespace-nowrap">Assigned Supervisor</th>
                 <th className="px-4 py-3.5 text-center whitespace-nowrap">Allowed Annual</th>
                 <th className="px-4 py-3.5 text-center whitespace-nowrap">Remaining Annual</th>
                 <th className="px-4 py-3.5 text-center whitespace-nowrap">Allowed Casual</th>
@@ -573,7 +676,7 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
             <tbody className="divide-y divide-slate-200">
               {visibleEmployees.length === 0 ? (
                 <tr>
-                  <td colSpan={isAdminOrHR ? 9 : 8} className="text-center py-8 text-sm text-slate-500">
+                  <td colSpan={isAdminOrHR ? 10 : 9} className="text-center py-8 text-sm text-slate-500">
                     No staff records found for this view.
                   </td>
                 </tr>
@@ -614,6 +717,42 @@ export default function HRDashboard({ currentUser, employees, onRefresh, onOpenA
                         <div className="text-xs text-slate-500 mt-1 flex items-center gap-1">
                           <Building2 className="w-3 h-3 shrink-0" /> {emp.dept}
                         </div>
+                      </td>
+
+                      {/* Assigned Supervisor */}
+                      <td className="px-4 py-4 whitespace-nowrap">
+                        {['EMPLOYEE', 'SUPERVISOR', 'MANAGER'].includes(emp.role) ? (
+                          canAssignSupervisor(emp) ? (
+                            <select
+                              value={emp.supervisorId ?? ''}
+                              disabled={busyEmpId === emp.id}
+                              onChange={(e) => handleAssignSupervisor(emp, e.target.value)}
+                              aria-label={`Assign supervisor for ${emp.name}`}
+                              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-medium focus:ring-2 focus:ring-[#1178a4] focus:outline-none max-w-[180px] disabled:opacity-50"
+                            >
+                              <option value="">
+                                {emp.role === 'EMPLOYEE' ? 'Unassigned (Direct to Manager)' : 'Unassigned (No Admin)'}
+                              </option>
+                              {getAssignableSupervisors(emp).map((sup) => (
+                                <option key={sup.id} value={sup.id}>
+                                  {emp.role === 'EMPLOYEE' ? sup.name : `${sup.name} (Admin)`}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-50 text-[#1178a4] border border-sky-200 whitespace-nowrap">
+                              {emp.supervisor
+                                ? emp.role === 'EMPLOYEE'
+                                  ? emp.supervisor.name
+                                  : `${emp.supervisor.name} (Admin)`
+                                : emp.role === 'EMPLOYEE'
+                                ? 'Direct to Manager'
+                                : 'Unassigned'}
+                            </span>
+                          )
+                        ) : (
+                          <span className="text-xs text-slate-400">&mdash;</span>
+                        )}
                       </td>
 
                       {/* Allowed Annual (Locked) */}

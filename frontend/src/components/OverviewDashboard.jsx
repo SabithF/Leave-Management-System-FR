@@ -113,7 +113,8 @@ export default function OverviewDashboard({
       if (currentUser.role === 'SUPERVISOR') {
         return (
           emp.dept === currentUser.dept &&
-          ['SUPERVISOR', 'EMPLOYEE'].includes(emp.role)
+          emp.role === 'EMPLOYEE' &&
+          Number(emp.supervisorId) === Number(currentUser.id)
         );
       }
       return false;
@@ -145,7 +146,8 @@ export default function OverviewDashboard({
       if (currentUser.role === 'SUPERVISOR') {
         return (
           req.employee?.dept === currentUser.dept &&
-          ['SUPERVISOR', 'EMPLOYEE'].includes(req.employee?.role)
+          req.employee?.role === 'EMPLOYEE' &&
+          Number(req.employee?.supervisorId) === Number(currentUser.id)
         );
       }
       return false;

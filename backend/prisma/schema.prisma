@@ -23,6 +23,9 @@ model Employee {
   attendanceDate       String
   presentToday         Boolean        @default(false)
   presentTime          String?
+  supervisorId         Int?
+  supervisor           Employee?      @relation("SupervisorSubordinates", fields: [supervisorId], references: [id], onDelete: SetNull)
+  subordinates         Employee[]     @relation("SupervisorSubordinates")
   leaveRequests        LeaveRequest[]
 }
 
